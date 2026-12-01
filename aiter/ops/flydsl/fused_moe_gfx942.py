@@ -911,12 +911,27 @@ def _run_prefill(
     )
 
     if weight_dtype_str == "fp8":
-        down_in, down_in_scale = quant_func(
-            gemm1_out.view(problem.batch * problem.topk, -1),
-            scale=None,
-            quant_dtype=w2.dtype,
-            num_rows=None,
-        )
+        intermediate = gemm1_out.view(problem.batch * problem.topk, -1)
+        if (
+            quant_type == QuantType.per_Token
+            and w2.dtype == torch.float8_e4m3fnuz
+            and hidden_states.dtype == torch.bfloat16
+            and (problem.hidden_dim, problem.inter_dim, problem.experts, problem.topk)
+            == (2048, 256, 257, 9)
+            and get_gfx() == "gfx942"
+        ):
+            from aiter.ops.flydsl.kernels.moe_gemm_2stage_gfx942.quant_256 import (
+                quant_per_row_256,
+            )
+
+            down_in, down_in_scale = quant_per_row_256(intermediate)
+        else:
+            down_in, down_in_scale = quant_func(
+                intermediate,
+                scale=None,
+                quant_dtype=w2.dtype,
+                num_rows=None,
+            )
     else:
         down_in = gemm1_out
         down_in_scale = torch.empty(1, dtype=torch.float32, device=hidden_states.device)

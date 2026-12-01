@@ -66,6 +66,35 @@ LOGITS_DIFF_LIMIT = 1e-3
 PATH_DIFF_LIMIT = 0.1
 
 
+def test_quant_per_row_256():
+    """Match HIP FP8 bytes/scales, including tails and reciprocal tie cases."""
+    from aiter.ops.flydsl.kernels.moe_gemm_2stage_gfx942.quant_256 import (
+        quant_per_row_256,
+    )
+
+    hip_quant = aiter.get_hip_quant(QuantType.per_Token)
+    for rows in (1, 7, 8, 9, 129, 4096):
+        torch.manual_seed(rows)
+        # Wide dynamic range exercises subnormal FP8 rounding boundaries.
+        x = (
+            torch.randn(rows, 256, device="cuda")
+            * torch.exp2(torch.randn(rows, 256, device="cuda") * 8)
+        ).bfloat16()
+        if rows >= 8:
+            x[0] = 0
+            x[1] = 1
+            x[2] = -1
+            x[3] = 1e-20
+            x[4] = 1e20
+        expected, expected_scale = hip_quant(x, quant_dtype=dtypes.fp8)
+        for rows_per_block in (1, 2, 4, 8):
+            actual, actual_scale = quant_per_row_256(x, rows_per_block=rows_per_block)
+            torch.testing.assert_close(actual_scale, expected_scale, rtol=0, atol=0)
+            torch.testing.assert_close(
+                actual.view(torch.uint8), expected.view(torch.uint8), rtol=0, atol=0
+            )
+
+
 def guarded_task_buffers(sorted_expert_ids, experts, cu_count):
     """allocate_task_buffers with canaries before and after every buffer."""
     full, tail = compact.task_capacities(
@@ -585,6 +614,7 @@ def main():
     args = parser.parse_args()
 
     test_config_strings()
+    test_quant_per_row_256()
     summarize(
         "Compact task table",
         [
