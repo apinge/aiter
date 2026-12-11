@@ -12,17 +12,48 @@ For each chunk, form the strictly lower-triangular gated KKT matrix ``A`` and
 
 Inputs are token-major and outputs are head-major. ``g_scale`` controls whether
 ``g_cumsum`` is published in natural-log or log2 space.
+
+One workgroup of 4 waves per (chunk, head group), 12.2 KB of LDS so that 5 fit
+per CU. A head group is the H / Hg v heads that share one k head (or a single
+v head when grouping would leave fewer than GROUP_MIN_WGS workgroups):
+  * KKT depends on k only, so it runs once per group: k is staged one
+    64-feature half at a time and the 10 blocks on or below the diagonal are
+    split 3 / 3 / 2 / 2 over the waves, whose accumulators stay in registers
+    for all heads of the group. k is also read once per group.
+  * Per head: gating, then A and C live in 11 packed fp32 16x16 slots. Each
+    wave inverts its diagonal block (the transposed products are bounced
+    through LDS instead of being recomputed: same values bit for bit); the 6
+    off-diagonal blocks of C take three levels of 4 products per wave, with
+    the reference's MFMA sequence per block.
+  * WY is split by output feature block (u_bar or w_bar, 64 features per
+    wave, all 64 tokens) with every MFMA operand in registers, so the right-hand
+    side is read and the result written as full 128-byte rows, without LDS.
+    The zero blocks of C above the diagonal are skipped unless they can change
+    a result (an inf / NaN right-hand side). The next head's right-hand side
+    and g / beta are prefetched during the current head.
+  * gfx942 has no f32 -> bf16 instruction: the RNE runs as integer ops behind
+    a NaN probe that replays the reference conversion.
+Every output is bit-identical to the reference formulation (one MFMA order per
+element, symmetric MFMA operand swaps only).
 """
 
 import functools
+from types import SimpleNamespace
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith as _mlir_arith
+from flydsl._mlir.dialects import llvm as _llvm
+from flydsl._mlir.dialects import scf as _scf
 from flydsl.expr import (
     const_expr,
     gpu,
     range_constexpr,
+    rocdl,
 )
+from flydsl.expr.typing import T as _T
+from flydsl.runtime.device import get_rocm_arch
 
 
 def _exp2_f32(x):
@@ -30,20 +61,112 @@ def _exp2_f32(x):
     return fx.Float32(fx.rocdl.exp2(fx.Float32.ir_type, x.ir_value()))
 
 
+# gfx942 has no f32->bf16 instruction and LLVM's RNE expansion spends 5 VALU per
+# element, most of it on NaN quieting. The integer RNE below is exact for every
+# non-NaN value; a NaN probe per batch replays the reference conversion.
+_FAST_BF16 = not get_rocm_arch().startswith("gfx95")
+_PACK_HI16_SEL = 0x07060302
+
+
+def _rne_hi_bits(v):
+    """u32 vector whose high halves are the RNE bf16 of ``v`` (non-NaN)."""
+    u = v.bitcast(fx.Uint32)
+    return u + ((u >> 16) & 1) + 0x7FFF
+
+
+def _bf16_rne_fast(v):
+    """fp32 vector -> bf16 vector, exact for non-NaN; pairs packed by v_perm."""
+    r = _rne_hi_bits(v)
+    words = [
+        rocdl.perm_b32(r[i + 1], r[i], _PACK_HI16_SEL) for i in range(0, v.numel, 2)
+    ]
+    return fx.Vector.from_elements(words, dtype=fx.Uint32).bitcast(fx.BFloat16)
+
+
+def _nan_probe(vecs):
+    """i1 that is true when any element of the fp32 vectors is NaN (inf*0 and
+    inf-inf add harmless false positives)."""
+    halves = []
+    for v in vecs:
+        for i in range(0, v.numel, 4):
+            halves.append((v.shuffle(v, [i, i + 1]), v.shuffle(v, [i + 2, i + 3])))
+    acc = halves[0][0] + halves[0][1]
+    for a, b in halves[1:]:
+        acc = fx.fma(a, b, acc)
+    return _mlir_arith.cmpf(
+        _mlir_arith.CmpFPredicate.UNO, acc[0].ir_value(), acc[1].ir_value()
+    )
+
+
+def _nonfinite_probe(vecs):
+    """i1 that is true when any element of the fp32 vectors is inf or NaN (finite
+    products that overflow add harmless false positives)."""
+    halves = []
+    for v in vecs:
+        for i in range(0, v.numel, 4):
+            halves.append((v.shuffle(v, [i, i + 1]), v.shuffle(v, [i + 2, i + 3])))
+    acc = halves[0][0] + halves[0][1]
+    for a, b in halves[1:]:
+        acc = fx.fma(a, b, acc)
+    acc = acc - acc
+    return _mlir_arith.cmpf(
+        _mlir_arith.CmpFPredicate.UNO, acc[0].ir_value(), acc[1].ir_value()
+    )
+
+
+def _wave_any(pred_i1):
+    """Wave-uniform OR of a per-lane i1."""
+    mask = fx.Int64(rocdl.ballot(_T.i64, pred_i1))
+    return mask != 0
+
+
+def _cvt_bf16_exact(vecs, probe=None, probe_i1=None):
+    """fp32 vectors -> bf16 vectors, bit-identical to ``.to(fx.BFloat16)``.
+    ``probe`` (default ``vecs``): fp32 vectors whose NaN-freeness implies
+    theirs, in contiguous registers so the probe needs no moves; ``probe_i1``:
+    an already computed per-lane i1 that is true whenever any of them is NaN."""
+    if not _FAST_BF16:
+        return [v.to(fx.BFloat16) for v in vecs]
+    fast = [_bf16_rne_fast(v) for v in vecs]
+    if_op = _scf.IfOp(
+        probe_i1 if probe_i1 is not None else _nan_probe(vecs if probe is None else probe),
+        [f.ir_value().type for f in fast],
+        has_else=True,
+    )
+    with ir.InsertionPoint(if_op.then_block):
+        _scf.YieldOp([v.to(fx.BFloat16).ir_value() for v in vecs])
+    with ir.InsertionPoint(if_op.else_block):
+        _scf.YieldOp([f.ir_value() for f in fast])
+    return [fx.Vector(r) for r in if_op.results]
+
+
 WARP_SIZE = 64
 BLOCK_THREADS = 256
+# Head-grouped launch only from this many (chunk, k head) workgroups on.
+GROUP_MIN_WGS = 1024
 
 
-def _mfma16(a_bf16x4, b_bf16x4, c_f32x4):
-    frag_a = fx.make_rmem_tensor(4, fx.BFloat16)
-    frag_b = fx.make_rmem_tensor(4, fx.BFloat16)
-    frag_c = fx.make_rmem_tensor(4, fx.Float32)
-    frag_a.store(fx.BFloat16x4(a_bf16x4))
-    frag_b.store(fx.BFloat16x4(b_bf16x4))
-    frag_c.store(fx.Float32x4(c_f32x4))
-    mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
-    fx.gemm(mma, frag_c, frag_a, frag_b, frag_c)
-    return fx.Float32x4(frag_c.load())
+def _load_vec(atom, tile, width, numeric):
+    frag = fx.make_rmem_tensor(width, numeric)
+    fx.copy(atom, tile, frag)
+    return frag.load()
+
+
+def _store_vec(atom, tile, value, width, numeric):
+    frag = fx.make_rmem_tensor(width, numeric)
+    frag.store(value)
+    fx.copy(atom, frag, tile)
+
+
+def _mfma_bf16(a_bf16x4, b_bf16x4, c_f32x4):
+    """16x16x16 bf16 MFMA, lane l: A[l%16][4(l//16)+i], B[l%16][4(l//16)+i]
+    (B indexed (N, K)), C[4(l//16)+i][l%16]."""
+    return fx.Vector(
+        rocdl.mfma_f32_16x16x16bf16_1k(
+            _T.f32x4,
+            [a_bf16x4.bitcast(fx.Int16), b_bf16x4.bitcast(fx.Int16), c_f32x4, 0, 0, 0],
+        )
+    )
 
 
 def _mfma16_f32(a_f32x4, b_f32x4, c_f32x4):
@@ -62,60 +185,6 @@ def _mfma16_f32(a_f32x4, b_f32x4, c_f32x4):
     return fx.Float32x4(frag_c.load())
 
 
-def _acc16_n4():
-    """Return a zeroed four-tile accumulator."""
-    frag = fx.make_rmem_tensor((4, 1, 4), fx.Float32)
-    frag.store(fx.Vector.filled(16, 0.0, fx.Float32))
-    return frag
-
-
-def _gemm16_n4(frag_c, a_bf16x4, bs):
-    frag_a = fx.make_rmem_tensor((4, 1), fx.BFloat16)
-    frag_b = fx.make_rmem_tensor((4, 4), fx.BFloat16)
-    a_v = fx.BFloat16x4(a_bf16x4)
-    for p in range(4):
-        frag_a[p, 0] = a_v[p]
-        for en in range(4):
-            frag_b[p, en] = fx.BFloat16x4(bs[en])[p]
-    mma = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
-    fx.gemm(mma, frag_c, frag_a, frag_b, frag_c)
-
-
-def _accum_to_bf16x4(d_f32x4):
-    d = fx.Float32x4(d_f32x4)
-    return fx.BFloat16x4([d[p].to(fx.BFloat16) for p in range(4)])
-
-
-# Keep the staging layout consistent between writes and reads.
-SWZ_SR = 16
-
-
-def _swizzled_vt_view(s_t):
-    """Return the logical ``[feature, token]`` staging view."""
-    coord_swizzle = fx.static(
-        fx.CoordSwizzleType.get(2, SWZ_SR.bit_length() - 1, [0], 2, [1])
-    )
-    logical_coords = fx.make_composed_layout(
-        coord_swizzle, fx.make_identity_layout((WARP_SIZE, WARP_SIZE))
-    )
-    row_stride = fx.get(fx.get_stride(fx.get_layout(s_t)), 0)
-    physical = fx.make_layout((WARP_SIZE, row_stride), (row_stride, 1))
-    return fx.make_view(
-        fx.get_iter(s_t),
-        fx.make_composed_layout(physical, logical_coords),
-    )
-
-
-def _load_mfma_tile_vt_tiled(s_t, n_tile, k_tile, lane, tiled_copy, copy_atom):
-    tile = _tile16_view(s_t, n_tile * 16, k_tile * 16)
-    # Match the copy coordinate to the staging layout.
-    thr_copy = tiled_copy.get_slice(lane ^ (n_tile * 16))
-    part_src = thr_copy.partition_S(tile)
-    frag = fx.make_fragment_like(part_src)
-    fx.copy(copy_atom, part_src, frag)
-    return fx.BFloat16x4(frag.load())
-
-
 def _tile16_view(s_t, row_base, col_base, transpose=False):
     layout = fx.get_layout(s_t)
     row_stride = fx.get(fx.get_stride(layout), 0)
@@ -125,20 +194,6 @@ def _tile16_view(s_t, row_base, col_base, transpose=False):
         fx.get_iter(s_t) + offset,
         fx.make_layout((16, 16), strides),
     )
-
-
-def _load_fp32_tile(
-    s_t, row_base, col_base, thr_copy, copy_atom, transpose=False, negate=False
-):
-    """Load one fp32 tile and cast it to bf16."""
-    src = _tile16_view(s_t, row_base, col_base, transpose)
-    part_src = thr_copy.partition_S(src)
-    frag = fx.make_fragment_like(part_src)
-    fx.copy(copy_atom, part_src, frag)
-    vals = fx.Float32x4(frag.load())
-    if negate:
-        vals = -vals
-    return fx.BFloat16x4([vals[p].to(fx.BFloat16) for p in range(4)])
 
 
 def _load_fp32_tile_raw(
@@ -172,43 +227,41 @@ def _identity_frag(lane):
     return fx.Float32x4(elems)
 
 
-def _wy_prefetch(src, copy_atom, thr_copy):
-    part_src = thr_copy.partition_S(src)
-    regs = fx.make_fragment_like(part_src)
-    fx.copy(copy_atom, part_src, regs)
-    return regs
+def _concat(vecs):
+    out = vecs[0]
+    for v in vecs[1:]:
+        out = out.shuffle(v, list(range(out.numel + v.numel)))
+    return out
 
 
-def _wy_epilogue_to_lds(wy, dst, copy_atom):
-    for en in range_constexpr(4):
-        for p in range_constexpr(4):
-            dst_p = dst[(None, p), 0, en]
-            frag_p = fx.make_fragment_like(dst_p)
-            frag_p.store(fx.BFloat16x1(wy[p, 0, en].to(fx.BFloat16)))
-            fx.copy(copy_atom, frag_p, dst_p)
+def _split(vec, width):
+    return [
+        vec.shuffle(vec, list(range(i, i + width))) for i in range(0, vec.numel, width)
+    ]
 
 
-def _wy_scatter(regs, s_vT, s_beta, gc, is_k, tid, stage_iters, svec_per_row, svec):
-    """Scale and transpose the RHS while preserving its staging layout."""
-    for it in range(stage_iters):
-        vals = fx.Vector(regs[None, it, 0].load())
-        p = tid + it * BLOCK_THREADS
-        j = p // svec_per_row
-        row0 = (p % svec_per_row) * svec
-        scale_j = (gc if is_k else s_beta)[j]
-        for vv in range(svec):
-            val = vals[vv].to(fx.Float32)
-            s_vT[row0 + vv, j] = (val * scale_j).to(fx.BFloat16)
-
-
-def _wave_inclusive_scan(val, tid, width, zero):
+def _wave_inclusive_scan(val, lane, width, zero):
+    """Inclusive prefix sum over ``width`` lanes; lane-relative addresses come from
+    ``lane`` (not a hoistable lane id) and the additions are those of the
+    shuffle-up scan."""
     csum = val
     s = 1
     while s < width:
-        prev = gpu.shuffle(csum, s, width, mode="up")
-        csum = csum + (tid >= s).select(prev, zero)
+        addr = ((lane - s) * 4).ir_value()
+        prev_i = rocdl.ds_bpermute(_T.i32, addr, csum.bitcast(fx.Int32).ir_value())
+        prev = fx.Int32(prev_i).bitcast(fx.Float32)
+        csum = csum + (lane >= s).select(prev, zero)
         s <<= 1
     return csum
+
+
+def _opaque_zero():
+    """An i32 zero the compiler cannot see through: lane values rebuilt from it
+    inside a loop are recomputed per iteration instead of being hoisted (and
+    held in registers) across the whole loop."""
+    return fx.Int32(
+        _llvm.inline_asm(_T.i32, [], "v_mov_b32 $0, 0", "=v", has_side_effects=True)
+    )
 
 
 @functools.lru_cache(maxsize=64)
@@ -228,31 +281,58 @@ def compile_gdn_prepare(
     assert BT == 64 and K == 128 and V == 128, "gdn_prepare targets the BT=64 main path"
     LOG2E = 1.4426950408889634
 
-    KS = K + 4
-    VTS = BT + 4
-    ASA = BT + 1
     BK_SUB = 64
-    OUT_S = BK_SUB
-    N_K_ITERS = K // BK_SUB
-    N_V_ITERS = V // BK_SUB
-    assert BT * VTS * 2 + BT * OUT_S * 2 <= max(BT * KS * 2, BT * ASA * 4)
+    assert V == K == 2 * BK_SUB  # one 64-feature block of u_bar or w_bar per wave
+    # k is staged for KKT one 64-feature half at a time, in rows of 17 cells
+    # of 4 bf16 (one cell of padding keeps the MFMA operand reads on distinct
+    # banks).
+    KH_ROW_CELLS = BK_SUB // 4 + 1
+    # The fp32 blocks of A / C live in 11 packed 16x16 slots of row stride 17:
+    # 0-3 diagonal (A_ii, then C_ii), 4-9 L21 L31 L32 L41 L42 L43 (A blocks,
+    # later C blocks), 10 one partial product of the merges.
+    ASP = 17
+    N_SLOTS = 11
+    # Final slot of block (row, col) of C.
+    C_SLOT = {
+        (0, 0): 0,
+        (1, 1): 1,
+        (2, 2): 2,
+        (3, 3): 3,
+        (1, 0): 4,
+        (2, 0): 5,
+        (3, 0): 7,
+        (2, 1): 6,
+        (3, 1): 10,
+        (3, 2): 8,
+    }
 
-    @fx.struct
-    class _WYStaging:
-        s_vT: fx.Array[fx.BFloat16, BT * VTS, 16]
-        s_out: fx.Array[fx.BFloat16, BT * OUT_S, 16]
+    def _a_slot(rblk, cblk):
+        return rblk if rblk == cblk else 4 + rblk * (rblk - 1) // 2 + cblk
+
+    # KKT blocks (row block, column block) per wave: 3, 3, 2, 2 of the 10 on or
+    # below the diagonal, so the per-head gating is balanced.
+    KKT_TILES = [
+        [(0, 0), (1, 0), (1, 1)],
+        [(2, 0), (2, 1), (2, 2)],
+        [(3, 0), (3, 1)],
+        [(3, 2), (3, 3)],
+    ]
 
     # These fields alias because their lifetimes do not overlap.
     @fx.union
     class _P0:
-        s_k: fx.Array[fx.BFloat16, BT * KS, 16]
-        s_A: fx.Array[fx.Float32, BT * ASA, 16]
-        wy: _WYStaging
+        s_kh: fx.Array[fx.BFloat16, BT * KH_ROW_CELLS * 4, 16]
+        s_A: fx.Array[fx.Float32, N_SLOTS * 16 * ASP, 16]
+        # The same slots once C is final: bf16 MFMA A operands, 8 bytes per lane.
+        s_Cb: fx.Array[fx.BFloat16, N_SLOTS * 16 * ASP * 2, 16]
 
     @fx.struct
     class _SharedStorage:
-        s_g: fx.Array[fx.Float32, BT, 16]
-        s_beta: fx.Array[fx.Float32, BT, 16]
+        # g_cumsum (later beta * exp(g_cumsum)) then beta, as one array so the
+        # WY scale read is a single view for both wave pairs.
+        s_gb: fx.Array[fx.Float32, 2 * BT, 16]
+        # 1 when some token's u / w scale is outside [-1, 1] (or NaN).
+        s_flag: fx.Array[fx.Int32, 4, 16]
         p0: _P0
 
     @flyc.kernel(known_block_size=[BLOCK_THREADS, 1, 1], name="gdn_prepare_kernel")
@@ -268,20 +348,22 @@ def compile_gdn_prepare(
         T: fx.Int32,
         H: fx.Int32,
         Hg: fx.Int32,
+        hg_magic: fx.Int32,
+        hpw: fx.Int32,
     ):
-        tid = fx.Int32(gpu.thread_id("x"))
-        rep = H // Hg
+        tid0 = fx.Int32(gpu.thread_id("x"))
         buf_copy_i32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
         buf_copy_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
-
-        lane = tid % WARP_SIZE
-        warp = tid // WARP_SIZE
+        # Wave-uniform: readfirstlane keeps warp branches and addresses scalar.
+        warp = fx.Int32(rocdl.readfirstlane(_T.i32, (tid0 // WARP_SIZE).ir_value()))
         warp16 = warp * 16
+        is_u = warp < 2
 
+        # grid = (chunks, head groups, sequences): a workgroup runs the hpw v
+        # heads h0 .. h0 + hpw - 1, which share one k head (hpw divides H / Hg).
         i_t = fx.Int32(gpu.block_id("x"))
-        i_bh = fx.Int32(gpu.block_id("y"))
-        i_b = i_bh // H
-        i_h = i_bh % H
+        i_y = fx.Int32(gpu.block_id("y"))
+        i_b = fx.Int32(gpu.block_id("z"))
         if const_expr(is_varlen):
             cu_g = fx.rocdl.make_buffer_tensor(cu_t)
             bos_src = fx.make_view(fx.get_iter(cu_g) + i_b, fx.make_layout(1, 1))
@@ -297,9 +379,12 @@ def compile_gdn_prepare(
             bos = i_b * T
             seqlen = T
 
-        i_hg = i_h // rep
+        h0 = i_y * hpw
+        # h0 // (H // Hg) as a multiply-shift (hg_magic = ceil(2^16 / rep);
+        # exact while h0 * (rep - 1) < 2^16).
+        i_hg = (h0 * hg_magic) >> 16
         chunk_start = i_t * BT
-        n_chunks = (seqlen + BT - 1) // BT
+        n_chunks = (seqlen + BT - 1) >> 6
         active = i_t < n_chunks
 
         if active:
@@ -308,456 +393,557 @@ def compile_gdn_prepare(
             lim_gb = (seq_end * H * 4).ir_value()
             lim_k = (seq_end * Hg * K * 2).ir_value()
             lim_v = (seq_end * H * V * 2).ir_value()
-            # Head-major output range for this chunk.
-            if const_expr(is_varlen):
-                hm_row = i_h * T + bos  # B == 1, T == T_flat
-                hm_end = i_h * T + seq_end
-            else:
-                hm_row = (i_b * H + i_h) * T
-                hm_end = hm_row + seqlen
-            hm_row = hm_row + chunk_start
-            lim_gcs = (hm_end * 4).ir_value()
-            lim_ub = (hm_end * V * 2).ir_value()
-            lim_wb = (hm_end * K * 2).ir_value()
             k_g = fx.rocdl.make_buffer_tensor(k_t, num_records_bytes=lim_k)
             v_g = fx.rocdl.make_buffer_tensor(v_t, num_records_bytes=lim_v)
             g_g = fx.rocdl.make_buffer_tensor(g_t, num_records_bytes=lim_gb)
             beta_g = fx.rocdl.make_buffer_tensor(beta_t, num_records_bytes=lim_gb)
-            gcs_g = fx.rocdl.make_buffer_tensor(gcs_t, num_records_bytes=lim_gcs)
-            wbar_g = fx.rocdl.make_buffer_tensor(wbar_t, num_records_bytes=lim_wb)
-            ubar_g = fx.rocdl.make_buffer_tensor(ubar_t, num_records_bytes=lim_ub)
 
             lds = fx.SharedAllocator().allocate(_SharedStorage)
-            s_g = lds.s_g.peek().view(fx.make_layout(BT, 1))
-            s_beta = lds.s_beta.peek().view(fx.make_layout(BT, 1))
-            s_k = lds.p0.s_k.peek().view(fx.make_layout((BT, K), (KS, 1)))
-            s_A = lds.p0.s_A.peek().view(fx.make_layout((BT, BT), (ASA, 1)))
-            s_vT = lds.p0.wy.s_vT.peek().view(fx.make_layout((BT, BT), (VTS, 1)))
-            s_vT_swz = _swizzled_vt_view(s_vT)
-            s_out = lds.p0.wy.s_out.peek().view(fx.make_layout((BT, OUT_S), (OUT_S, 1)))
+            s_g = lds.s_gb.peek().view(fx.make_layout(BT, 1))
+            s_beta = fx.make_view(
+                fx.get_iter(lds.s_gb.peek().view(fx.make_layout(2 * BT, 1))) + BT,
+                fx.make_layout(BT, 1),
+            )
+            s_gb4 = lds.s_gb.peek().view(fx.make_layout((2 * BT // 4, 4), (4, 1)))
+            s_flag = lds.s_flag.peek().view(fx.make_layout(4, 1))
+            s_kh4 = lds.p0.s_kh.peek().view(
+                fx.make_layout((BT * KH_ROW_CELLS, 4), (4, 1))
+            )
+            # Slot i is rows 16i .. 16i + 15 of this view.
+            SLOT_CELLS = 16 * ASP // 2  # 8-byte cells per slot
+            s_Cb4 = lds.p0.s_Cb.peek().view(
+                fx.make_layout((N_SLOTS * SLOT_CELLS, 4), (4, 1))
+            )
+            s_A = lds.p0.s_A.peek().view(fx.make_layout((N_SLOTS * 16, 16), (ASP, 1)))
 
-            base_gb = (bos + chunk_start) * H + i_h
-            base_k = ((bos + chunk_start) * Hg + i_hg) * K
-            base_v = ((bos + chunk_start) * H + i_h) * V
-            base_gcs = hm_row
-            base_ub = hm_row * V
-            base_wb = hm_row * K
+            tok0 = bos + chunk_start
+            base_k = (tok0 * Hg + i_hg) * K
+            k_rows = fx.Tensor(
+                fx.make_view(
+                    fx.get_iter(k_g) + base_k,
+                    fx.make_layout((BT, K // 4, 4), (Hg * K, 4, 1)),
+                )
+            )
+            k_rows8 = fx.Tensor(
+                fx.make_view(
+                    fx.get_iter(k_g) + base_k,
+                    fx.make_layout((BT, K // 8, 8), (Hg * K, 8, 1)),
+                )
+            )
             zero_f = fx.Float32(0.0)
-            is_lane = tid < BT
 
             buf_copy = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
-            lds_copy16 = fx.make_copy_atom(fx.UniversalCopy16b(), fx.BFloat16)
+            buf_copy64 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.BFloat16)
             lds_copy32 = fx.make_copy_atom(fx.UniversalCopy32b(), fx.Float32)
-            lds_copy128 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.BFloat16)
-            # The padded row stride requires narrower aligned copies.
+            lds_copy128_f32 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
             lds_copy64 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.BFloat16)
 
             mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16))
-            block_mma = fx.make_tiled_mma(
-                mma_atom, fx.make_layout((4, 1, 1), (1, 0, 0))
-            )
-            block_thr_mma = block_mma.thr_slice(tid)
-            block_copy_A = fx.make_tiled_copy_A(lds_copy64, block_mma).get_slice(tid)
-            block_copy_B = fx.make_tiled_copy_B(lds_copy64, block_mma).get_slice(tid)
-            block_copy_C32 = fx.make_tiled_copy_C(lds_copy32, block_mma).get_slice(tid)
-            block_copy_C16 = fx.make_tiled_copy_C(lds_copy16, block_mma).get_slice(tid)
-
             wave_mma = fx.make_tiled_mma(mma_atom, fx.make_layout((1, 1, 1), (0, 0, 0)))
-            wave_copy_A32 = fx.make_tiled_copy_A(lds_copy32, wave_mma).get_slice(lane)
-            wave_copy_B32 = fx.make_tiled_copy_B(lds_copy32, wave_mma).get_slice(lane)
-            wave_tiled_copy_B16 = fx.make_tiled_copy_B(lds_copy64, wave_mma)
-            wave_copy_C32 = fx.make_tiled_copy_C(lds_copy32, wave_mma).get_slice(lane)
 
-            k_load_copy = fx.make_tiled_copy_tv(
-                buf_copy,
-                fx.make_layout((16, 16), (16, 1)),
-                fx.make_layout((1, 8), (1, 1)),
-            ).get_slice(tid)
-            k_store_copy = fx.make_tiled_copy_tv(
-                lds_copy64,
-                fx.make_layout((16, 16), (16, 1)),
-                fx.make_layout((1, 8), (1, 1)),
-            ).get_slice(tid)
-            k_src = k_load_copy.partition_S(
-                fx.make_view(
-                    fx.get_iter(k_g) + base_k,
-                    fx.make_layout((BT, K), (Hg * K, 1)),
-                )
-            )
-            k_dst = k_store_copy.partition_D(s_k)
-
-            if is_lane:
-                gi = base_gb + tid * H
-                g_src = fx.make_view(fx.get_iter(g_g) + gi, fx.make_layout(1, 1))
-                beta_src = fx.make_view(fx.get_iter(beta_g) + gi, fx.make_layout(1, 1))
-                g_reg = fx.make_fragment_like(g_src)
-                beta_reg = fx.make_fragment_like(beta_src)
-                fx.copy(buf_copy_f32, g_src, g_reg)
-                fx.copy(buf_copy_f32, beta_src, beta_reg)
-                gv = g_reg[0]
-                bv = beta_reg[0]
-                csum = _wave_inclusive_scan(gv, tid, BT, zero_f)
-                s_g[tid] = csum
-                s_beta[tid] = bv
-                out = csum if g_scale == 1.0 else csum * g_scale
-                gcs_dst = fx.make_view(
-                    fx.get_iter(gcs_g) + base_gcs + tid, fx.make_layout(1, 1)
-                )
-                gcs_reg = fx.make_fragment_like(gcs_dst)
-                gcs_reg[0] = out
-                fx.copy(buf_copy_f32, gcs_reg, gcs_dst)
-
-            kkt = block_thr_mma.make_fragment_C(s_A)
-            kkt.fill(0.0)
-            kregs = fx.make_fragment_like(k_src)
-            fx.copy(buf_copy, k_src, kregs)
-            gc = s_g
-            # Publish k, g, and beta before forming KKT.
-            fx.copy(lds_copy64, k_store_copy.retile(kregs), k_dst)
-            gpu.barrier()
-
-            # Form the gated strictly lower-triangular KKT matrix.
-            for ek in range_constexpr(K // 16):
-                s_k_tile = fx.make_view(
-                    fx.get_iter(s_k) + ek * 16,
-                    fx.make_layout((BT, 16), (KS, 1)),
-                )
-                frag_a = block_thr_mma.make_fragment_A(s_k_tile)
-                frag_b = block_thr_mma.make_fragment_B(s_k_tile)
-                fx.copy(
-                    lds_copy64,
-                    block_copy_A.partition_S(s_k_tile),
-                    block_copy_A.retile(frag_a),
-                )
-                fx.copy(
-                    lds_copy64,
-                    block_copy_B.partition_S(s_k_tile),
-                    block_copy_B.retile(frag_b),
-                )
-                fx.gemm(mma_atom, kkt, frag_a, frag_b, kkt)
-            # s_A aliases s_k, so all s_k reads must complete before storing s_A.
-            gpu.barrier()
-            n16 = lane % 16
-            mb4 = (lane // 16) * 4
-            for en in range_constexpr(4):
-                for p in range_constexpr(4):
-                    s = warp16 + mb4 + p
-                    r = en * 16 + n16
-                    cval = kkt[(p, 0), 0, en]
-                    beta_s = s_beta[s]
-                    gc_s = gc[s]
-                    gc_r = gc[r]
-                    decay = _exp2_f32((gc_s - gc_r) * LOG2E)
-                    aval = (s > r).select(cval * beta_s * decay, zero_f)
-                    kkt[(p, 0), 0, en] = aval
-            fx.copy(
-                lds_copy32,
-                block_copy_C32.retile(kkt),
-                block_copy_C32.partition_D(s_A),
-            )
-            gpu.barrier()
-
-            # Replace g_cumsum with the scale for the w_bar right-hand side.
-            if is_lane:
-                gc_j = gc[tid]
-                beta_j = s_beta[tid]
-                gc[tid] = beta_j * _exp2_f32(gc_j * LOG2E)
-
-            # Invert each diagonal block with (I+B)(I+B^2)(I+B^4)(I+B^8).
-            # Keep the inverse polynomial in fp32. The fp32 MFMA path retains
-            # matrix-level parallelism without the unstable bf16 round trips.
-            br = warp16
-            neg_A = _load_fp32_tile_raw(
-                s_A, br, br, wave_copy_A32, lds_copy32, negate=True
-            )
-            I_acc = _identity_frag(lane)
-            z4 = fx.Float32x4(0.0)
-            neg_A_T = _load_fp32_tile_raw(
-                s_A,
-                br,
-                br,
-                wave_copy_B32,
-                lds_copy32,
-                transpose=True,
-                negate=True,
-            )
-            b2 = _mfma16_f32(neg_A, neg_A_T, z4)
-            b2t = _mfma16_f32(neg_A_T, neg_A, z4)
-            b4 = _mfma16_f32(b2t, b2, z4)
-            b4t = _mfma16_f32(b2, b2t, z4)
-            C_acc = _mfma16_f32(b4t, b4, I_acc)
-            C_acc = _mfma16_f32(b4t, C_acc, C_acc)
-            C_acc = _mfma16_f32(b2t, C_acc, C_acc)
-            C_acc = _mfma16_f32(neg_A, C_acc, C_acc)
-            _store_fp32_tile(s_A, br, br, C_acc, wave_copy_C32, lds_copy32)
-            for it in range_constexpr((16 * 16 + WARP_SIZE - 1) // WARP_SIZE):
-                idx = lane + it * WARP_SIZE
-                rr = idx // 16
-                cc = idx % 16
-                if rr < cc:
-                    s_A[br + rr, br + cc] = zero_f
-            gpu.barrier()
-
-            # Keep off-diagonal merges in FP32 as well: BF16 round trips
-            # discard residuals when the keys are strongly correlated.
-            sav_L32 = fx.Float32x4(0.0)
-            sav_L43 = fx.Float32x4(0.0)
-            sav_L42 = fx.Float32x4(0.0)
-            if warp == 0:
-                sav_L32 = _load_fp32_tile_raw(s_A, 32, 16, wave_copy_A32, lds_copy32)
-                sav_L42 = _load_fp32_tile_raw(s_A, 48, 16, wave_copy_A32, lds_copy32)
-            if warp < 2:
-                sav_L43 = _load_fp32_tile_raw(s_A, 48, 32, wave_copy_A32, lds_copy32)
-            # Complete aliased block preloads before sibling stores.
-            gpu.barrier()
-
-            kept_c21 = z4
-            kept_c32 = z4
-            kept_c31 = z4
-            if warp == 0:
-                t = _mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 16, 0, wave_copy_A32, lds_copy32),
-                    _load_fp32_tile_raw(s_A, 0, 0, wave_copy_B32, lds_copy32, True),
-                    z4,
-                )
-                kept_c21 = -_mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 16, 16, wave_copy_A32, lds_copy32),
-                    fx.Float32x4(t),
-                    z4,
-                )
-                _store_fp32_tile(s_A, 16, 0, kept_c21, wave_copy_C32, lds_copy32)
-            if warp == 1:
-                t = _mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 32, 16, wave_copy_A32, lds_copy32),
-                    _load_fp32_tile_raw(s_A, 16, 16, wave_copy_B32, lds_copy32, True),
-                    z4,
-                )
-                kept_c32 = -_mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 32, 32, wave_copy_A32, lds_copy32),
-                    fx.Float32x4(t),
-                    z4,
-                )
-                _store_fp32_tile(s_A, 32, 16, kept_c32, wave_copy_C32, lds_copy32)
-            if warp == 2:
-                t = _mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 48, 32, wave_copy_A32, lds_copy32),
-                    _load_fp32_tile_raw(s_A, 32, 32, wave_copy_B32, lds_copy32, True),
-                    z4,
-                )
-                c43 = -_mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 48, 48, wave_copy_A32, lds_copy32),
-                    fx.Float32x4(t),
-                    z4,
-                )
-                _store_fp32_tile(s_A, 48, 32, c43, wave_copy_C32, lds_copy32)
-            gpu.barrier()
-
-            if warp == 0:
-                t = _mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 32, 0, wave_copy_A32, lds_copy32),
-                    _load_fp32_tile_raw(s_A, 0, 0, wave_copy_B32, lds_copy32, True),
-                    z4,
-                )
-                t = _mfma16_f32(sav_L32, fx.Float32x4(kept_c21), t)
-                kept_c31 = -_mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 32, 32, wave_copy_A32, lds_copy32),
-                    fx.Float32x4(t),
-                    z4,
-                )
-                _store_fp32_tile(s_A, 32, 0, kept_c31, wave_copy_C32, lds_copy32)
-            if warp == 1:
-                t = _mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 48, 16, wave_copy_A32, lds_copy32),
-                    _load_fp32_tile_raw(s_A, 16, 16, wave_copy_B32, lds_copy32, True),
-                    z4,
-                )
-                t = _mfma16_f32(sav_L43, fx.Float32x4(kept_c32), t)
-                c42 = -_mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 48, 48, wave_copy_A32, lds_copy32),
-                    fx.Float32x4(t),
-                    z4,
-                )
-                _store_fp32_tile(s_A, 48, 16, c42, wave_copy_C32, lds_copy32)
-            gpu.barrier()
-
-            if warp == 0:
-                t = _mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 48, 0, wave_copy_A32, lds_copy32),
-                    _load_fp32_tile_raw(s_A, 0, 0, wave_copy_B32, lds_copy32, True),
-                    z4,
-                )
-                t = _mfma16_f32(sav_L42, fx.Float32x4(kept_c21), t)
-                t = _mfma16_f32(sav_L43, fx.Float32x4(kept_c31), t)
-                c41 = -_mfma16_f32(
-                    _load_fp32_tile_raw(s_A, 48, 48, wave_copy_A32, lds_copy32),
-                    fx.Float32x4(t),
-                    z4,
-                )
-                _store_fp32_tile(s_A, 48, 0, c41, wave_copy_C32, lds_copy32)
-            gpu.barrier()
-
-            SVEC = 8
-            SVEC_PER_ROW = BK_SUB // SVEC
-            STAGE_ITERS = (BT * SVEC_PER_ROW + BLOCK_THREADS - 1) // BLOCK_THREADS
-            assert STAGE_ITERS * BLOCK_THREADS == BT * SVEC_PER_ROW
-            wy_copy = fx.make_tiled_copy_tv(
-                buf_copy,
-                fx.make_layout((32, 8), (8, 1)),
-                fx.make_layout((1, SVEC), (1, 1)),
-            ).get_slice(tid)
-            v_row_stride = H * V
-            k_row_stride = Hg * K
-            ub_row_stride = V
-            wb_row_stride = K
-            GVEC = 8
-            out_copy = fx.make_tiled_copy_tv(
-                buf_copy,
-                fx.make_layout((8, 8), (8, 1)),
-                fx.make_layout((1, GVEC), (1, 1)),
-            ).get_slice(lane)
-            out_src = out_copy.partition_S(
-                fx.make_view(
-                    fx.get_iter(s_out) + warp16 * OUT_S,
-                    fx.make_layout((16, BK_SUB), (OUT_S, 1)),
-                )
-            )
-            wy_lds_dst = block_copy_C16.partition_D(s_out)
-            reg = _wy_prefetch(
-                fx.make_view(
-                    fx.get_iter(v_g) + base_v,
-                    fx.make_layout((BT, BK_SUB), (v_row_stride, 1)),
-                ),
-                buf_copy,
-                wy_copy,
-            )
-
-            # Cache C before reusing its aliased shared storage.
-            cached_C = [
-                _load_fp32_tile(
-                    s_A,
-                    warp16,
-                    ek * 16,
-                    wave_copy_A32,
-                    lds_copy32,
-                )
-                for ek in range(4)
-            ]
-            gpu.barrier()
-
-            # u_bar = C @ (v*beta)
-            for v_it in range_constexpr(N_V_ITERS):
-                voff = v_it * BK_SUB
-                # Fence the previous s_vT reads before overwriting the tile.
-                if const_expr(v_it > 0):
-                    gpu.barrier()
-                _wy_scatter(
-                    reg,
-                    s_vT_swz,
-                    s_beta,
-                    gc,
-                    False,
-                    tid,
-                    STAGE_ITERS,
-                    SVEC_PER_ROW,
-                    SVEC,
-                )
-                if v_it + 1 < N_V_ITERS:
-                    reg = _wy_prefetch(
-                        fx.make_view(
-                            fx.get_iter(v_g) + base_v + (v_it + 1) * BK_SUB,
-                            fx.make_layout((BT, BK_SUB), (v_row_stride, 1)),
-                        ),
-                        buf_copy,
-                        wy_copy,
+            def _v_rows(h):
+                return fx.Tensor(
+                    fx.make_view(
+                        fx.get_iter(v_g) + (tok0 * H + h) * V,
+                        fx.make_layout((BT, V // 4, 4), (H * V, 4, 1)),
                     )
+                )
+
+            def _ctx(tid):
+                """Lane-dependent values and the helpers that use them, built from
+                ``tid`` (the loop rebuilds them from an opaque copy)."""
+                c = SimpleNamespace()
+                c.tid = tid
+                c.lane = tid % WARP_SIZE
+                c.n16 = c.lane % 16
+                c.mb4 = (c.lane // 16) * 4
+                c.lane_q = c.lane >> 4
+                c.is_lane = tid < BT
+                c.f4 = (warp & 1) * (BK_SUB // 4) + c.n16
+                c.cA = fx.make_tiled_copy_A(lds_copy32, wave_mma).get_slice(c.lane)
+                c.cB = fx.make_tiled_copy_B(lds_copy32, wave_mma).get_slice(c.lane)
+                c.cC = fx.make_tiled_copy_C(lds_copy32, wave_mma).get_slice(c.lane)
+                return c
+
+            def _load_rows(c, rows):
+                """Lane (q, n) takes rows 16ek + 4q + i, features 4n .. 4n + 3 of
+                its 64-feature block."""
+                return _concat(
+                    [
+                        _load_vec(
+                            buf_copy64,
+                            fx.slice(rows, (16 * ek + 4 * c.lane_q + i, c.f4, None)),
+                            4,
+                            fx.BFloat16,
+                        )
+                        for ek in range(4)
+                        for i in range(4)
+                    ]
+                )
+
+            def _load_rhs(c, h):
+                """WY right-hand side of head h: v for u_bar, k for w_bar."""
+                rhs = fx.Vector.filled((64,), 0.0, fx.BFloat16)
+                if is_u:
+                    rhs = _load_rows(c, _v_rows(h))
                 else:
-                    reg = _wy_prefetch(
-                        fx.make_view(
-                            fx.get_iter(k_g) + base_k,
-                            fx.make_layout((BT, BK_SUB), (k_row_stride, 1)),
-                        ),
-                        buf_copy,
-                        wy_copy,
-                    )
-                gpu.barrier()
-                wy = _acc16_n4()
-                for ek in range_constexpr(BT // 16):
-                    a = cached_C[ek]
-                    bs = [
-                        _load_mfma_tile_vt_tiled(
-                            s_vT,
-                            en,
-                            ek,
-                            lane,
-                            wave_tiled_copy_B16,
-                            lds_copy64,
-                        )
-                        for en in range(4)
-                    ]
-                    _gemm16_n4(wy, a, bs)
-                _wy_epilogue_to_lds(wy, wy_lds_dst, lds_copy16)
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                out_regs = fx.make_fragment_like(out_src)
-                fx.copy(lds_copy128, out_src, out_regs)
-                out_dst = out_copy.partition_D(
-                    fx.make_view(
-                        fx.get_iter(ubar_g) + base_ub + warp16 * ub_row_stride + voff,
-                        fx.make_layout((16, BK_SUB), (ub_row_stride, 1)),
-                    )
-                )
-                fx.copy(buf_copy, out_regs, out_dst)
+                    rhs = _load_rows(c, k_rows)
+                return rhs
 
-            # w_bar = C @ (k * beta * exp(g))
-            for k_it in range_constexpr(N_K_ITERS):
-                koff = k_it * BK_SUB
-                gpu.barrier()
-                _wy_scatter(
-                    reg,
-                    s_vT_swz,
-                    s_beta,
-                    gc,
-                    True,
-                    tid,
-                    STAGE_ITERS,
-                    SVEC_PER_ROW,
-                    SVEC,
-                )
-                if k_it + 1 < N_K_ITERS:
-                    reg = _wy_prefetch(
-                        fx.make_view(
-                            fx.get_iter(k_g) + base_k + (k_it + 1) * BK_SUB,
-                            fx.make_layout((BT, BK_SUB), (k_row_stride, 1)),
-                        ),
+            def _load_gb(c, h):
+                """g and beta of head h for the chunk's tokens, in wave 0."""
+                gb = fx.Vector.filled((2,), 0.0, fx.Float32)
+                if c.is_lane:
+                    gi = tok0 * H + h + c.tid * H
+                    g_src = fx.make_view(fx.get_iter(g_g) + gi, fx.make_layout(1, 1))
+                    b_src = fx.make_view(fx.get_iter(beta_g) + gi, fx.make_layout(1, 1))
+                    g_reg = fx.make_fragment_like(g_src)
+                    b_reg = fx.make_fragment_like(b_src)
+                    fx.copy(buf_copy_f32, g_src, g_reg)
+                    fx.copy(buf_copy_f32, b_src, b_reg)
+                    gb = fx.Vector.from_elements([g_reg[0], b_reg[0]], dtype=fx.Float32)
+                return gb
+
+            # ---- prologue: k (once per head group), first head's operands.
+            c0 = _ctx(tid0)
+            # k: thread owns rows kr, kr + 32 x 8 features at 8 * kc of each half.
+            kr = tid0 >> 3
+            kc = tid0 & 7
+            k_half = [
+                [
+                    _load_vec(
                         buf_copy,
-                        wy_copy,
+                        fx.slice(k_rows8, (kr + 32 * rr, 8 * hh + kc, None)),
+                        8,
+                        fx.BFloat16,
                     )
-                gpu.barrier()
-                wy = _acc16_n4()
-                for ek in range_constexpr(BT // 16):
-                    a = cached_C[ek]
-                    bs = [
-                        _load_mfma_tile_vt_tiled(
-                            s_vT,
-                            en,
-                            ek,
-                            lane,
-                            wave_tiled_copy_B16,
+                    for rr in range(2)
+                ]
+                for hh in range(2)
+            ]
+            gb0 = _load_gb(c0, h0)
+            # w_bar's right-hand side for the first head comes from the staged k.
+            rhs0 = fx.Vector.filled((64,), 0.0, fx.BFloat16)
+            if is_u:
+                rhs0 = _load_rows(c0, _v_rows(h0))
+
+            def _stage_k_half(hh):
+                for rr in range_constexpr(2):
+                    for j in range_constexpr(2):
+                        _store_vec(
                             lds_copy64,
+                            fx.slice(
+                                s_kh4,
+                                ((kr + 32 * rr) * KH_ROW_CELLS + 2 * kc + j, None),
+                            ),
+                            k_half[hh][rr].shuffle(
+                                k_half[hh][rr], [4 * j, 4 * j + 1, 4 * j + 2, 4 * j + 3]
+                            ),
+                            4,
+                            fx.BFloat16,
                         )
-                        for en in range(4)
+
+            def _kh_op(rblk, ek):
+                return _load_vec(
+                    lds_copy64,
+                    fx.slice(
+                        s_kh4,
+                        ((rblk * 16 + c0.n16) * KH_ROW_CELLS + 4 * ek + c0.lane_q, None),
+                    ),
+                    4,
+                    fx.BFloat16,
+                )
+
+            def _kkt_half(w, accs):
+                out = []
+                for t, (rb, cb) in enumerate(KKT_TILES[w]):
+                    acc = accs[t]
+                    for ek in range_constexpr(BK_SUB // 16):
+                        acc = _mfma_bf16(_kh_op(rb, ek), _kh_op(cb, ek), acc)
+                    out.append(acc)
+                return out + accs[len(out):]
+
+            def _w_rhs_from_lds():
+                return _concat(
+                    [
+                        _load_vec(
+                            lds_copy64,
+                            fx.slice(
+                                s_kh4,
+                                (
+                                    (16 * ek + 4 * c0.lane_q + i) * KH_ROW_CELLS + c0.n16,
+                                    None,
+                                ),
+                            ),
+                            4,
+                            fx.BFloat16,
+                        )
+                        for ek in range(4)
+                        for i in range(4)
                     ]
-                    _gemm16_n4(wy, a, bs)
-                _wy_epilogue_to_lds(wy, wy_lds_dst, lds_copy16)
-                fx.rocdl.s_waitcnt(lgkmcnt=0)
-                out_regs = fx.make_fragment_like(out_src)
-                fx.copy(lds_copy128, out_src, out_regs)
-                out_dst = out_copy.partition_D(
+                )
+
+            # KKT once per head group: wave w accumulates its blocks over both
+            # 64-feature halves of k (the reference's MFMA order per block).
+            zacc = fx.Vector.filled((4,), 0.0, fx.Float32)
+            kkt_cat = _concat([zacc, zacc, zacc])
+            _stage_k_half(0)
+            gpu.barrier()
+            for w in range_constexpr(4):
+                if warp == w:
+                    kkt_cat = _concat(_kkt_half(w, _split(kkt_cat, 4)))
+            if warp == 2:
+                rhs0 = _w_rhs_from_lds()
+            gpu.barrier()
+            _stage_k_half(1)
+            gpu.barrier()
+            for w in range_constexpr(4):
+                if warp == w:
+                    kkt_cat = _concat(_kkt_half(w, _split(kkt_cat, 4)))
+            if warp == 3:
+                rhs0 = _w_rhs_from_lds()
+
+            # ---- per-head loop
+            c_zero = fx.Int64(0)
+            c_one = fx.Int64(1)
+            n_heads = fx.Int64(hpw)
+            for j_h, state in range(c_zero, n_heads, c_one, init=[kkt_cat, rhs0, gb0]):
+                kkt_v = fx.Vector(state[0], (12,), fx.Float32)
+                kkt_in = _split(kkt_v, 4)
+                rhs = fx.Vector(state[1], (64,), fx.BFloat16)
+                gb = fx.Vector(state[2], (2,), fx.Float32)
+                c = _ctx(tid0 + _opaque_zero())
+                j32 = fx.Int32(j_h)
+                h = h0 + j32
+                # Wave-uniform; the last head of a group prefetches nothing.
+                has_next = j32 + 1 < hpw
+                h_next = h + 1
+
+                # Head-major output range for this chunk.
+                if const_expr(is_varlen):
+                    hm_row = h * T + bos  # B == 1, T == T_flat
+                    hm_end = h * T + seq_end
+                else:
+                    hm_row = (i_b * H + h) * T
+                    hm_end = hm_row + seqlen
+                hm_row = hm_row + chunk_start
+                gcs_g = fx.rocdl.make_buffer_tensor(
+                    gcs_t, num_records_bytes=(hm_end * 4).ir_value()
+                )
+                wbar_g = fx.rocdl.make_buffer_tensor(
+                    wbar_t, num_records_bytes=(hm_end * K * 2).ir_value()
+                )
+                ubar_g = fx.rocdl.make_buffer_tensor(
+                    ubar_t, num_records_bytes=(hm_end * V * 2).ir_value()
+                )
+                u_out = fx.Tensor(
                     fx.make_view(
-                        fx.get_iter(wbar_g) + base_wb + warp16 * wb_row_stride + koff,
-                        fx.make_layout((16, BK_SUB), (wb_row_stride, 1)),
+                        fx.get_iter(ubar_g) + hm_row * V,
+                        fx.make_layout((BT, V // 4, 4), (V, 4, 1)),
                     )
                 )
-                fx.copy(buf_copy, out_regs, out_dst)
+                w_out = fx.Tensor(
+                    fx.make_view(
+                        fx.get_iter(wbar_g) + hm_row * K,
+                        fx.make_layout((BT, K // 4, 4), (K, 4, 1)),
+                    )
+                )
+
+                # g_cumsum of head h (wave 0), published and staged with beta.
+                if c.is_lane:
+                    csum = _wave_inclusive_scan(gb[0], c.lane, BT, zero_f)
+                    s_g[c.tid] = csum
+                    s_beta[c.tid] = gb[1]
+                    out = csum if g_scale == 1.0 else csum * g_scale
+                    gcs_dst = fx.make_view(
+                        fx.get_iter(gcs_g) + hm_row + c.tid, fx.make_layout(1, 1)
+                    )
+                    gcs_reg = fx.make_fragment_like(gcs_dst)
+                    gcs_reg[0] = out
+                    fx.copy(buf_copy_f32, gcs_reg, gcs_dst)
+                gb_next = gb
+                if has_next:
+                    gb_next = _load_gb(c, h_next)
+                gpu.barrier()
+
+                # Gate this wave's KKT blocks into A and park them in their slots.
+                def _gate(acc, rblk, cblk):
+                    col = cblk * 16 + c.n16
+                    g_s = _load_vec(
+                        lds_copy128_f32,
+                        fx.slice(s_gb4, (rblk * 4 + c.lane_q, None)),
+                        4,
+                        fx.Float32,
+                    )
+                    b_s = _load_vec(
+                        lds_copy128_f32,
+                        fx.slice(s_gb4, (BT // 4 + rblk * 4 + c.lane_q, None)),
+                        4,
+                        fx.Float32,
+                    )
+                    g_c = s_g[col]
+                    vals = []
+                    for p in range_constexpr(4):
+                        decay = _exp2_f32((g_s[p] - g_c) * LOG2E)
+                        vals.append(
+                            (rblk * 16 + c.mb4 + p > col).select(
+                                acc[p] * b_s[p] * decay, zero_f
+                            )
+                        )
+                    return fx.Float32x4(vals)
+
+                for w in range_constexpr(4):
+                    if warp == w:
+                        for t, (rb, cb) in enumerate(KKT_TILES[w]):
+                            _store_fp32_tile(
+                                s_A,
+                                16 * _a_slot(rb, cb),
+                                0,
+                                _gate(kkt_in[t], rb, cb),
+                                c.cC,
+                                lds_copy32,
+                            )
+                gpu.barrier()
+
+                # Replace g_cumsum with the scale for the w_bar right-hand side.
+                if c.is_lane:
+                    gc_j = s_g[c.tid]
+                    beta_j = s_beta[c.tid]
+                    wsc = beta_j * _exp2_f32(gc_j * LOG2E)
+                    s_g[c.tid] = wsc
+                    # |scale| <= 1 keeps every bf16(rhs * scale) of finite rhs finite.
+                    in_range = (fx.Float32(abs(beta_j)) <= 1.0) & (
+                        fx.Float32(abs(wsc)) <= 1.0
+                    )
+                    bad = _wave_any((~in_range).ir_value())
+                    s_flag[0] = bad.select(fx.Int32(1), fx.Int32(0))
+
+                # Invert each diagonal block with (I+B)(I+B^2)(I+B^4)(I+B^8).
+                neg_A = _load_fp32_tile_raw(s_A, warp16, 0, c.cA, lds_copy32, negate=True)
+                I_acc = _identity_frag(c.lane)
+                z4 = fx.Float32x4(0.0)
+                neg_A_T = _load_fp32_tile_raw(
+                    s_A, warp16, 0, c.cB, lds_copy32, transpose=True, negate=True
+                )
+                b2 = _mfma16_f32(neg_A, neg_A_T, z4)
+                # The transposed products are the transposes bit for bit (same
+                # products, same order): bounce them through the wave's own slot.
+                _store_fp32_tile(s_A, warp16, 0, b2, c.cC, lds_copy32)
+                b2t = _load_fp32_tile_raw(s_A, warp16, 0, c.cA, lds_copy32)
+                b4 = _mfma16_f32(b2t, b2, z4)
+                _store_fp32_tile(s_A, warp16, 0, b4, c.cC, lds_copy32)
+                b4t = _load_fp32_tile_raw(s_A, warp16, 0, c.cA, lds_copy32)
+                C_acc = _mfma16_f32(b4t, b4, I_acc)
+                C_acc = _mfma16_f32(b4t, C_acc, C_acc)
+                C_acc = _mfma16_f32(b2t, C_acc, C_acc)
+                C_acc = _mfma16_f32(neg_A, C_acc, C_acc)
+                # C-layout lane (q, n) holds rows 4q + p of column n: clear rows < n.
+                C_acc = fx.Float32x4(
+                    [(c.mb4 + p < c.n16).select(zero_f, C_acc[p]) for p in range(4)]
+                )
+                _store_fp32_tile(s_A, warp16, 0, C_acc, c.cC, lds_copy32)
+                gpu.barrier()
+
+                # bf16(rhs * scale) now, so rhs is dead before the merges: u_bar
+                # scales by beta (s_gb[BT:]), w_bar by beta * exp(g) (s_gb[:BT]).
+                rhs_raw = _split(rhs, 4)
+                sc_q0 = is_u.select(BT // 4, 0) + c.lane_q
+                xb = []
+                nonfinite = None
+                for ek in range_constexpr(4):
+                    sc = _load_vec(
+                        lds_copy128_f32,
+                        fx.slice(s_gb4, (sc_q0 + 4 * ek, None)),
+                        4,
+                        fx.Float32,
+                    )
+                    xf = [rhs_raw[4 * ek + i].to(fx.Float32) * sc[i] for i in range(4)]
+                    p_nf = _nonfinite_probe(xf)
+                    nonfinite = (
+                        p_nf if nonfinite is None else _mlir_arith.ori(nonfinite, p_nf)
+                    )
+                    xb += _cvt_bf16_exact(
+                        [
+                            fx.Vector.from_elements(
+                                [xf[i][en] for i in range(4)], dtype=fx.Float32
+                            )
+                            for en in range(4)
+                        ],
+                        probe_i1=p_nf,
+                    )
+                scale_bad = (
+                    fx.Int32(rocdl.readfirstlane(_T.i32, s_flag[0].ir_value())) != 0
+                )
+                full = _wave_any(nonfinite) | scale_bad
+
+                # Off-diagonal blocks of C, in FP32, as three levels of 16x16
+                # products with every wave doing 4 of them:
+                #   c21 = -C22 (L21 C11)    c32 = -C33 (L32 C22)    c43 = -C44 (L43 C33)
+                #   c31 = -C33 (L31 C11 + L32 c21)   c42 = -C44 (L42 C22 + L43 c32)
+                #   c41 = -C44 ((L41 C11 + L42 c21) + L43 c31)
+                # Slots: 0-3 C11..C44, 4 L21, 5 L31, 6 L32, 7 L41, 8 L42, 9 L43,
+                # 10 L42 C22 (then c42).
+                def _ld_a(slot):
+                    return _load_fp32_tile_raw(s_A, 16 * slot, 0, c.cA, lds_copy32)
+
+                def _ld_bt(slot):
+                    return _load_fp32_tile_raw(s_A, 16 * slot, 0, c.cB, lds_copy32, True)
+
+                def _ld_c(slot):
+                    return _load_fp32_tile_raw(s_A, 16 * slot, 0, c.cC, lds_copy32)
+
+                def _st_c(slot, val):
+                    _store_fp32_tile(s_A, 16 * slot, 0, val, c.cC, lds_copy32)
+
+                kept = z4
+                if warp == 0:
+                    kept = -_mfma16_f32(_ld_a(1), _mfma16_f32(_ld_a(4), _ld_bt(0), z4), z4)
+                    _st_c(4, kept)  # c21
+                if warp == 1:
+                    kept = -_mfma16_f32(_ld_a(2), _mfma16_f32(_ld_a(6), _ld_bt(1), z4), z4)
+                if warp == 2:
+                    kept = -_mfma16_f32(_ld_a(3), _mfma16_f32(_ld_a(9), _ld_bt(2), z4), z4)
+                if warp == 3:
+                    _st_c(5, _mfma16_f32(_ld_a(5), _ld_bt(0), z4))  # L31 C11
+                    _st_c(10, _mfma16_f32(_ld_a(8), _ld_bt(1), z4))  # L42 C22
+                gpu.barrier()
+
+                if warp == 0:
+                    t = _mfma16_f32(_ld_a(6), fx.Float32x4(kept), _ld_c(5))
+                    _st_c(5, -_mfma16_f32(_ld_a(2), fx.Float32x4(t), z4))  # c31
+                if warp == 1:
+                    t = _mfma16_f32(_ld_a(9), fx.Float32x4(kept), _ld_c(10))
+                    _st_c(10, -_mfma16_f32(_ld_a(3), fx.Float32x4(t), z4))  # c42
+                if warp == 2:
+                    t = _mfma16_f32(_ld_a(7), _ld_bt(0), z4)
+                    _st_c(7, _mfma16_f32(_ld_a(8), _ld_c(4), t))  # L41 C11 + L42 c21
+                gpu.barrier()
+
+                if warp == 3:
+                    t = _mfma16_f32(_ld_a(9), _ld_c(5), _ld_c(7))
+                    _st_c(7, -_mfma16_f32(_ld_a(3), fx.Float32x4(t), z4))  # c41
+                # L32 and L42 are dead now: park c32 and c43 there.
+                if warp == 1:
+                    _st_c(6, kept)  # c32
+                if warp == 2:
+                    _st_c(8, kept)  # c43
+                gpu.barrier()
+
+                # Every block of C to bf16 once, in place: each wave converts its
+                # share and rewrites the slot as 64 lanes x 8 bytes of A operand.
+                def _c_to_bf16(slots):
+                    vals = _cvt_bf16_exact([_ld_a(sl) for sl in slots])
+                    for sl, v in zip(slots, vals):
+                        _store_vec(
+                            lds_copy64,
+                            fx.slice(s_Cb4, (sl * SLOT_CELLS + c.lane, None)),
+                            v,
+                            4,
+                            fx.BFloat16,
+                        )
+
+                if warp == 0:
+                    _c_to_bf16([0, 1, 4])
+                if warp == 1:
+                    _c_to_bf16([2, 5, 6])
+                if warp == 2:
+                    _c_to_bf16([3, 7])
+                if warp == 3:
+                    _c_to_bf16([10, 8])
+                gpu.barrier()
+
+                # ---- WY, split by output feature block: waves 0/1 compute u_bar
+                # features [64 * (warp & 1), +64), waves 2/3 the same block of
+                # w_bar, for all 64 tokens. The zero C tiles above the diagonal add
+                # exact zeros (MFMA keeps denormal accumulators and never yields
+                # -0) unless some bf16(rhs * scale) of the wave is inf / NaN
+                # (0 * inf = NaN in the reference): they only run then.
+                def _store_rows(out, row0, bf):
+                    for p in range_constexpr(4):
+                        _store_vec(
+                            buf_copy64,
+                            fx.slice(out, (row0 + 4 * c.lane_q + p, c.f4, None)),
+                            bf[p],
+                            4,
+                            fx.BFloat16,
+                        )
+
+                zero_bf4 = fx.Vector.filled((4,), 0.0, fx.BFloat16)
+
+                def _zero_tiles(acc_cat, s):
+                    accz = _split(acc_cat, 4)
+                    for ek in range_constexpr(s + 1, 4):
+                        for en in range_constexpr(4):
+                            accz[en] = _mfma_bf16(zero_bf4, xb[4 * ek + en], accz[en])
+                    return _concat(accz)
+
+                def _wy_acc(s):
+                    c_row = [
+                        _load_vec(
+                            lds_copy64,
+                            fx.slice(s_Cb4, (C_SLOT[(s, ek)] * SLOT_CELLS + c.lane, None)),
+                            4,
+                            fx.BFloat16,
+                        )
+                        for ek in range(s + 1)
+                    ]
+                    acc = [fx.Vector.filled((4,), 0.0, fx.Float32) for _ in range(4)]
+                    for ek in range_constexpr(s + 1):
+                        for en in range_constexpr(4):
+                            acc[en] = _mfma_bf16(c_row[ek], xb[4 * ek + en], acc[en])
+                    if const_expr(s < 3):
+                        acc_cat = _concat(acc)
+                        if full:
+                            acc_cat = _zero_tiles(acc_cat, s)
+                        acc = _split(acc_cat, 4)
+                    return acc
+
+                def _store_rows_rne(out, row0, rows):
+                    # One row at a time keeps the RNE temporaries few.
+                    for p in range_constexpr(4):
+                        _store_vec(
+                            buf_copy64,
+                            fx.slice(out, (row0 + 4 * c.lane_q + p, c.f4, None)),
+                            _bf16_rne_fast(rows[p]),
+                            4,
+                            fx.BFloat16,
+                        )
+                        rocdl.sched_barrier(0)
+
+                def _emit_rows(out, s, rows, acc):
+                    if const_expr(_FAST_BF16):
+                        _store_rows_rne(out, 16 * s, rows)
+                        if_op = _scf.IfOp(_nan_probe(acc), [], has_else=False)
+                        with ir.InsertionPoint(if_op.then_block):
+                            _store_rows(out, 16 * s, [v.to(fx.BFloat16) for v in rows])
+                            _scf.YieldOp([])
+                    else:
+                        _store_rows(out, 16 * s, [v.to(fx.BFloat16) for v in rows])
+
+                def _wy_emit(s, acc):
+                    rows = [
+                        fx.Vector.from_elements(
+                            [acc[en][p] for en in range(4)], dtype=fx.Float32
+                        )
+                        for p in range(4)
+                    ]
+                    if is_u:
+                        _emit_rows(u_out, s, rows, acc)
+                    else:
+                        _emit_rows(w_out, s, rows, acc)
+
+                # Row block s needs C blocks (s, 0 .. s) only.
+                for s in range_constexpr(4):
+                    _wy_emit(s, _wy_acc(s))
+                # The next head's right-hand side lands under its scan, gating
+                # and diagonal inverses.
+                rhs_next = fx.Vector(
+                    _llvm.mlir_poison(rhs.ir_value().type), (64,), fx.BFloat16
+                )
+                if has_next:
+                    rhs_next = _load_rhs(c, h_next)
+
+                yield [kkt_v, rhs_next, gb_next]
 
     @flyc.jit
     def launch_gdn_prepare(
@@ -776,10 +962,26 @@ def compile_gdn_prepare(
         grid_y: fx.Int32,
         stream: fx.Stream,
     ):
+        rep = H // Hg
+        # A workgroup serves all v heads of a k head (KKT once) unless that leaves
+        # too few workgroups to fill the GPU; then one v head each.
+        hpw = (grid_x * Hg * (grid_y // H) >= GROUP_MIN_WGS).select(rep, fx.Int32(1))
         gdn_prepare_kernel(
-            k_t, v_t, g_t, beta_t, cu_t, wbar_t, ubar_t, gcs_t, T, H, Hg
+            k_t,
+            v_t,
+            g_t,
+            beta_t,
+            cu_t,
+            wbar_t,
+            ubar_t,
+            gcs_t,
+            T,
+            H,
+            Hg,
+            (65536 + rep - 1) // rep,
+            hpw,
         ).launch(
-            grid=(grid_x, grid_y, 1),
+            grid=(grid_x, H // hpw, grid_y // H),
             block=(BLOCK_THREADS, 1, 1),
             stream=stream,
         )
