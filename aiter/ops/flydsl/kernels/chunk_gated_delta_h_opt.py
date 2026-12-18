@@ -4,30 +4,50 @@
 """
 Gated Delta Net K5 hidden-state recurrence kernel (@flyc.kernel API).
 
-HIP-aligned fork: same ``mfma_f32_16x16x16bf16_1k`` instruction and warp
-partition (BT split-M, K split across waves, V not split) as the hand-tuned
-HIP/C++ K5 kernel; writes the public [..., V, K] layout through a [V][K]
-transpose buffer + b128 store (fp32 snapshots use two half-BV LDS rounds).
-Serially over the NT chunks: store the h snapshot for K6,
-v_new = u - w @ h, then
+Serially over the NT chunks of one (sequence, head, BV-wide V block): store the
+h snapshot for K6, v_new = u - w @ h, then
 h = h * exp(g_last) + k^T @ (v_new * exp(g_last - g_cumsum)).
+
+8 waves per workgroup in two sets of four; wave wt of either set owns token
+group wt (GEMM1) / K-row group wt (GEMM2). Every MFMA operand comes from LDS:
+  * set 0 runs GEMM1 transposed (b_v^T = h^T w^T, its V tiles permuted so a
+    lane's u / v_new columns of a token are contiguous: one 16-byte vector per
+    32 V columns, 8 bytes at BV=16), the gate and the gated-v_new scatter, and
+    loads u / g one chunk ahead;
+  * set 1 stages the k / w panels (loaded one chunk ahead) and copies the bf16
+    snapshot out of the h panel as whole [V][K] rows;
+  * both run GEMM2 (h += k^T @ gated) for their own 64-K block and write h back
+    to the GEMM1 operand panel.
+Each SIMD thus pairs an MFMA-heavy wave with a staging wave, and a chunk needs
+two barriers. On gfx942 the fp32 -> bf16 RNE runs as integer ops behind a NaN
+probe that replays the reference conversion (bit-exact, ``_make_bf16_emitter``).
 """
 
 import math
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import arith as _mlir_arith
+from flydsl._mlir.dialects import scf as _scf
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
+from flydsl.runtime.device import get_rocm_arch
 
 _LOG2E = math.log2(math.e)
 
 
-def _gview(tensor, base, shape, stride):
+def _gview(tensor, base, shape, stride, num_records_bytes=None):
     """Buffer-resource view of ``tensor`` rooted at ELEMENT offset ``base``
     (None = origin), replacing the slot's own memref layout. The innermost mode
-    is one vector access: slicing it off with ``None`` gives the copy tile."""
-    it = fx.get_iter(fx.rocdl.make_buffer_tensor(tensor, max_size=True))
+    is one vector access: slicing it off with ``None`` gives the copy tile.
+    ``num_records_bytes`` (from the tensor origin) makes the hardware drop
+    accesses past it instead of using the max-size descriptor."""
+    if num_records_bytes is None:
+        buf = fx.rocdl.make_buffer_tensor(tensor, max_size=True)
+    else:
+        buf = fx.rocdl.make_buffer_tensor(tensor, num_records_bytes=num_records_bytes)
+    it = fx.get_iter(buf)
     if base is not None:
         it = fx.add_offset(it, base)
     return fx.Tensor(fx.make_view(it, fx.make_layout(shape, stride)))
@@ -73,6 +93,104 @@ def _make_bf16_converter(trunc: bool):
     return lambda v: v.to(fx.BFloat16)
 
 
+# v_perm_b32 selector packing the high halves of (src_lo, src_hi) into one word.
+_PACK_HI16_SEL = 0x07060302
+
+
+def _bf16x4_rne_bits(v):
+    """RNE fp32x4 -> bf16x4 as integer ops: per element v_bfe + v_add3, one
+    v_perm per pair. Exact for finite values and +-inf, NOT for NaN."""
+    u = v.bitcast(fx.Uint32)
+    r = u + ((u >> 16) & 1) + 0x7FFF
+    words = [rocdl.perm_b32(r[i + 1], r[i], _PACK_HI16_SEL) for i in (0, 2)]
+    return fx.Vector.from_elements(words, dtype=fx.Uint32).bitcast(fx.BFloat16)
+
+
+def _make_bf16_emitter(trunc: bool):
+    """``emit(vecs, consume, probe=None)`` converts a list of fp32x4 to bf16x4
+    exactly like ``_make_bf16_converter`` and hands the result to ``consume``
+    (stores only, safe to replay).
+
+    gfx942 has no v_cvt_pk_bf16_f32 and LLVM's RNE expansion costs 5 VALU per
+    element for its NaN quieting. Here the integer RNE runs and is consumed
+    unconditionally; a v_pk_fma chain over ``probe`` (default ``vecs``; any
+    vector whose NaN-freeness implies theirs) flags NaN (inf*0 / inf-inf only add
+    false positives), and only waves holding one replay ``consume`` with the
+    reference conversion. No branch splits the fast path, so it schedules
+    freely against the surrounding MFMAs."""
+    one = _make_bf16_converter(trunc)
+    if trunc or get_rocm_arch().startswith("gfx95"):
+
+        def emit_plain(vecs, consume, probe=None):
+            consume([one(v) for v in vecs])
+
+        return emit_plain
+
+    def emit(vecs, consume, probe=None):
+        consume([_bf16x4_rne_bits(v) for v in vecs])
+        probe = vecs if probe is None else probe
+        acc = probe[0].shuffle(probe[0], [0, 1]) + probe[0].shuffle(probe[0], [2, 3])
+        for v in probe[1:]:
+            acc = fx.fma(v.shuffle(v, [0, 1]), v.shuffle(v, [2, 3]), acc)
+        has_nan = _mlir_arith.cmpf(
+            _mlir_arith.CmpFPredicate.UNO, acc[0].ir_value(), acc[1].ir_value()
+        )
+        if_op = _scf.IfOp(has_nan, [], has_else=False)
+        with ir.InsertionPoint(if_op.then_block):
+            consume([one(v) for v in vecs])
+            _scf.YieldOp([])
+
+    return emit
+
+
+def _make_bf16_values(trunc: bool):
+    """``cvt(vecs) -> bf16x4 list`` for values that stay in registers: the
+    integer RNE, or -- when any lane of the wave probes NaN -- the reference
+    conversion for the whole wave (both agree on every non-NaN element), behind
+    a wave-uniform branch so the fast path carries only the probe (a per-lane
+    replay of a short store gets if-converted into selects that always run)."""
+    one = _make_bf16_converter(trunc)
+    if trunc or get_rocm_arch().startswith("gfx95"):
+        return lambda vecs: [one(v) for v in vecs]
+
+    def cvt(vecs):
+        fast = _concat([_bf16x4_rne_bits(v) for v in vecs])
+        acc = vecs[0].shuffle(vecs[0], [0, 1]) + vecs[0].shuffle(vecs[0], [2, 3])
+        for v in vecs[1:]:
+            acc = fx.fma(v.shuffle(v, [0, 1]), v.shuffle(v, [2, 3]), acc)
+        has_nan = _mlir_arith.cmpf(
+            _mlir_arith.CmpFPredicate.UNO, acc[0].ir_value(), acc[1].ir_value()
+        )
+        mask = rocdl.ballot(T.i64, has_nan)
+        any_nan = _mlir_arith.cmpi(
+            _mlir_arith.CmpIPredicate.ne, mask, fx.Int64(0).ir_value()
+        )
+        if_op = _scf.IfOp(any_nan, [fast.ir_value().type], has_else=True)
+        with ir.InsertionPoint(if_op.then_block):
+            _scf.YieldOp([_concat([one(v) for v in vecs]).ir_value()])
+        with ir.InsertionPoint(if_op.else_block):
+            _scf.YieldOp([fast.ir_value()])
+        res = fx.Vector(if_op.results[0], (4 * len(vecs),), fx.BFloat16)
+        return _split(res, 4)
+
+    return cvt
+
+
+def _concat(vecs):
+    """Concatenate 1-D vectors of one dtype (scf.for state is one value each)."""
+    out = vecs[0]
+    for v in vecs[1:]:
+        out = out.shuffle(v, list(range(out.numel + v.numel)))
+    return out
+
+
+def _split(vec, width):
+    """Inverse of ``_concat`` for equal ``width`` parts."""
+    return [
+        vec.shuffle(vec, list(range(i, i + width))) for i in range(0, vec.numel, width)
+    ]
+
+
 def compile_chunk_gated_delta_h_opt(
     *,
     K: int,
@@ -101,81 +219,64 @@ def compile_chunk_gated_delta_h_opt(
     ``STATE_DTYPE_BF16`` puts ``h0`` / ``ht`` in bf16 (promote on load, demote
     on store); the f32 accumulator and the LDS layouts are unchanged.
 
-    ``SNAPSHOT_DTYPE_BF16=False`` writes fp32 snapshots in two half-BV LDS rounds.
+    ``SNAPSHOT_DTYPE_BF16=False`` stores the f32 accumulator as the snapshot.
     """
-    # BT=64 is baked into the wave mapping / load batching / BT_STEPS, gated_v
-    # alias-reuses h_state panel 1, and the LDS layout is validated at K=V=128.
+    # BT=64 is baked into the wave mapping (4 waves x 16 tokens / K rows) and
+    # the LDS layouts are validated at K=V=128.
     assert BT == 64, f"chunk_gated_delta_h_opt only supports BT=64, got BT={BT}"
     assert K == 128, f"chunk_gated_delta_h_opt only supports K=128, got K={K}"
     assert BV % 16 == 0, f"BV must be a multiple of the MFMA N of 16, got BV={BV}"
     NUM_K_BLOCKS = K // 64
+    K_TILES = K // 16  # GEMM1 contraction tiles
+    BT_TILES = BT // 16  # GEMM2 contraction tiles
 
     # ``_gview`` re-describes shape/stride, so only the memref ELEMENT TYPE
     # comes from the tensor: placeholders for unused slots must match dtypes.
 
     _fast_exp = _make_fast_exp(G_IS_LOG2_SCALED)
-    _f32x4_to_bf16x4 = _make_bf16_converter(BF16_CONVERT_TRUNC)
+    _emit_bf16 = _make_bf16_emitter(BF16_CONVERT_TRUNC)
+    _bf16_values = _make_bf16_values(BF16_CONVERT_TRUNC)
 
     WARP_SIZE = 64
-    NUM_WARPS = 4
+    N_REPEAT = BV // 16
+    NUM_WARPS = 8  # two sets of 4 waves; set s runs GEMM2 for 64-K block s
+    # k panel row-bit-4..5 swizzle and k staging form, picked per BV (layout
+    # only -- outputs do not depend on them): S<2,3,7> keeps the b32 pair store
+    # and the b64 quad store conflict free; at BV=16 HIP's S<2,2,8> measured
+    # faster, at BV=32 the quad store.
+    KP_SWZ_HI = (2, 3, 7) if BV >= 32 else (2, 2, 8)
+    QUAD_K_STORES = BV == 32
     BLOCK_THREADS = NUM_WARPS * WARP_SIZE
 
-    # Each k-step issues a lo/hi MFMA pair, so K_STEP is twice the MFMA K of 16.
-    MFMA_N = 16
-    K_STEP = 32
-    N_REPEAT = BV // MFMA_N
-
-    # w panels, one [BT][64] per 64-K block, written with HIP's
-    # ``w_panel_swizzle`` and read by GEMM1 as a plain contiguous-16-K b64.
-    LDS_WP_PANEL_ELEMS = BT * 64
-    LDS_WP_ELEMS = NUM_K_BLOCKS * LDS_WP_PANEL_ELEMS
-
-    # k panels, one [64 K-rows][BT tokens] per 64-K block, in HIP's rotating-
-    # pair swizzle: b128 pair load + b16x2 scatter, so GEMM2's A frag is a b64.
+    # k panels, one [64 K-rows][BT tokens] per 64-K block: b128 loads + b16x2
+    # pair (or, at BV=32, b64 4-token) scatter, so GEMM2's A frag is a b64.
     LDS_KP_PANEL_ELEMS = 64 * BT
     LDS_KP_ELEMS = NUM_K_BLOCKS * LDS_KP_PANEL_ELEMS
+    # h_state as GEMM1's A operand: cell (k_group G, v) = 4 consecutive K of one
+    # V column, at G*BV + (v ^ (((v >> 4) & 3) << 2) ^ ((G >> 1) & 15)); the
+    # XORs keep the (V-permuted) MFMA operand read, the accumulator write and
+    # the [V][K] snapshot copy-out (16 lanes of one V row over 16 k_group
+    # pairs) all bank-conflict free. The 16-block XOR is the identity at BV=16.
+    HP_CELLS = (K // 4) * BV
+    # gated v_new as GEMM2's B operand: cell (token_group, v) = 4 consecutive
+    # tokens of one V column; v is XORed with token_group & 3 and with its
+    # 16-block index (bits 2..3) so the 2-byte scatter from GEMM1's
+    # token-per-lane layout spreads over all banks.
+    GV_CELLS = (BT // 4) * BV
 
-    # gated v_new in a shared2 panel; GEMM2 B reads contiguously over BT.
-    LDS_GV_ELEMS = (BT // 4) * BV * 4  # 16 bt_groups x BV cols x 4 BT
+    # w as GEMM1's B operand, one [16 tokens][K] panel per token group (only
+    # that group's waves touch it): cell (token r, k_group G) at
+    # r*(K/4) + (G ^ r), so the 16 tokens of one fragment read hit 16 banks.
+    WP_CELLS = 4 * 16 * (K // 4)
 
-    # h_state panels (shared2), one [row_block][V] per 64-K block, so GEMM1's B
-    # frag is a plain b64. Each cell holds one k_group of 4 K.
-    LDS_HP_PANEL_ELEMS = (64 // 4) * BV * 4  # = 64 * BV per 64-K block
-    LDS_HP_ELEMS = NUM_K_BLOCKS * LDS_HP_PANEL_ELEMS
-    assert LDS_GV_ELEMS == LDS_HP_PANEL_ELEMS, (
-        f"gated_v aliases h_state panel 1 and must match it exactly, got "
-        f"{LDS_GV_ELEMS} vs {LDS_HP_PANEL_ELEMS}"
-    )
-
-    # [V][K] transpose buffer for the h snapshot store: V-major with K innermost
-    # so 8 adjacent K are one ds_read_b128 + one 16 B-aligned buffer_store.
-    LDS_HT_STRIDE = K
-    if SNAPSHOT_DTYPE_BF16:
-        HT_NUM = fx.BFloat16
-        SNAP_ROUNDS = 1
-    else:
-        HT_NUM = fx.Float32
-        SNAP_ROUNDS = 2 if N_REPEAT >= 2 else 1
-    assert SNAP_ROUNDS <= 2, "the chunk loop hand-places round 1, so 2 is the max"
-    SNAP_ROUND_SLOTS = N_REPEAT // SNAP_ROUNDS
-    SNAP_ROUND_ROWS = SNAP_ROUND_SLOTS * MFMA_N
-    LDS_HT_ELEMS = SNAP_ROUND_ROWS * LDS_HT_STRIDE
-
-    # ``wp`` / ``hp`` must each stay one Array: their views span both 64-K
-    # panels with a panel stride, so the panels have to be contiguous.
     @fx.struct
     class SharedStorage:
-        wp: fx.Array[fx.BFloat16, LDS_WP_ELEMS, 16]
         kp: fx.Array[fx.BFloat16, LDS_KP_ELEMS, 16]
-        hp: fx.Array[fx.BFloat16, LDS_HP_ELEMS, 16]
-        ht: fx.Array[HT_NUM, LDS_HT_ELEMS, 16]
+        wp: fx.Array[fx.BFloat16, WP_CELLS * 4, 16]
+        hp: fx.Array[fx.BFloat16, HP_CELLS * 4, 16]
+        gv: fx.Array[fx.BFloat16, GV_CELLS * 4, 16]
 
     LOAD_VEC_WIDTH = 8  # 8 bf16 = 16 bytes = buffer_load_dwordx4
-    THREADS_PER_ROW_64 = 64 // LOAD_VEC_WIDTH  # 8
-    ROWS_PER_BATCH_64 = BLOCK_THREADS // THREADS_PER_ROW_64  # 32
-    NUM_LOAD_BATCHES_64 = BT // ROWS_PER_BATCH_64  # 2
-
-    K_STEPS_PER_BLOCK = 64 // K_STEP
 
     @flyc.kernel(name="chunk_gdn_fwd_h_flydsl_opt")
     def gdn_h_kernel(
@@ -204,7 +305,7 @@ def compile_chunk_gated_delta_h_opt(
 
         cp_i32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Int32)
         cp_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), fx.Float32)
-        cp_bf16 = fx.make_copy_atom(fx.rocdl.BufferCopy16b(), fx.BFloat16)
+        cp_bf16x4 = fx.make_copy_atom(fx.rocdl.BufferCopy64b(), fx.BFloat16)
         cp_bf16x8 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.BFloat16)
 
         # State-pool gather: the slot is ``state_indices[i_n]`` into a
@@ -218,7 +319,13 @@ def compile_chunk_gated_delta_h_opt(
 
         tid = fx.thread_idx.x
         wid = tid // WARP_SIZE
+        wt = wid % 4  # token / K-row group
+        ws = wid // 4  # wave set
         lane = tid % WARP_SIZE
+        # MFMA lane split: lane_n is the 16-wide row/col index, lane_q the
+        # 4-deep k-group (A/B operands) or row-group (C) index.
+        lane_n = lane % 16
+        lane_q = lane // 16
 
         # h0/ht element type follows the compile-time flag. The accesses are 4
         # contiguous K, so the copy atom is sized to match (b64 bf16, b128 f32).
@@ -227,53 +334,33 @@ def compile_chunk_gated_delta_h_opt(
             fx.rocdl.BufferCopy64b() if STATE_DTYPE_BF16 else fx.rocdl.BufferCopy128b(),
             state_num,
         )
-        cp_snapshot_x4 = fx.make_copy_atom(fx.rocdl.BufferCopy128b(), fx.Float32)
+        snap_num = fx.BFloat16 if SNAPSHOT_DTYPE_BF16 else fx.Float32
+        cp_snapshot_x4 = fx.make_copy_atom(
+            (
+                fx.rocdl.BufferCopy64b()
+                if SNAPSHOT_DTYPE_BF16
+                else fx.rocdl.BufferCopy128b()
+            ),
+            snap_num,
+        )
 
         if const_expr(IS_VARLEN):
             cu_view = _gview(cu_seqlens_tensor, None, (N_val + 1, 1), (1, 1))
             co_view = _gview(chunk_offsets_tensor, None, (N_val, 1), (1, 1))
 
-        # -- LDS -- every MMA operand panel is a view in the shape the tiled MMA
-        # expects (A as (M, K), B as (N, K)), so partition_S computes per-lane
-        # addresses once outside the chunk loop. K nests as (4, k_groups,
-        # panels): the inner 4 = one k_group = one MFMA operand = one b64, kept
-        # contiguous by the base=2 of every swizzle.
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-
-        KG_PER_BLOCK = 64 // 4  # k_groups per 64-K panel
-
-        # GEMM1 A -- w panels as (BT, K): [BT][64] row-major + S<4,2,4>, the
-        # layout form of HIP's ``w_panel_swizzle``; both panels share one view.
-        sW = lds.wp.view(
-            fx.make_composed_layout(
-                fx.static(fx.SwizzleType.get(4, 2, 4)),
-                fx.make_layout(
-                    (BT, (4, KG_PER_BLOCK, NUM_K_BLOCKS)),
-                    (64, (1, 4, LDS_WP_PANEL_ELEMS)),
-                ),
-            ),
-        )
-        # GEMM1 B -- h_state panels (shared2) as (BV, K). No swizzle needed.
-        sH = lds.hp.view(
-            fx.make_layout(
-                (BV, (4, KG_PER_BLOCK, NUM_K_BLOCKS)),
-                (4, (1, BV * 4, LDS_HP_PANEL_ELEMS)),
-            )
-        )
-        # GEMM2 B -- gated_v as (BV, BT). ALIASES h_state panel 1 (a separate
-        # buffer costs an occupancy step); a WAR barrier orders it after GEMM1.
-        sGV = fx.make_view(
-            lds.hp.ptr + LDS_HP_PANEL_ELEMS,
-            fx.make_layout((BV, (4, BT // 4)), (4, (1, BV * 4))),
-        )
+        sHP = lds.hp.view(fx.make_layout((HP_CELLS, 4), (4, 1)))
+        sWP = lds.wp.view(fx.make_layout((WP_CELLS, 4), (4, 1)))
+        sGV4 = lds.gv.view(fx.make_layout((GV_CELLS, 4), (4, 1)))
+        sGV1 = lds.gv.view(fx.make_layout((GV_CELLS * 4, 1), (1, 1)))
 
         # GEMM2 A -- k panels as (64, BT), one panel being k^T of a 64-K block:
-        # [64][BT] row-major + S<2,2,8> + S<4,2,4>, the layout form of HIP's
-        # ``k_panel_rotating_pair_addr_bytes``. Two swizzles because the store
-        # (K-row bits 3..5) and the MFMA A read (bits 0..3) must both stay
-        # conflict-free, folding six row bits into the four usable bits 3..6.
-        # Index with fx.slice: partition_S mishandles a NESTED composed layout
-        # and silently produces wrong addresses.
+        # [64][BT] row-major + KP_SWZ_HI + S<4,2,4>. Two swizzles because the
+        # k store (K-row bits 3..5 vary across a wave) and the MFMA A read
+        # (bits 0..3) must both stay conflict-free: S<4,2,4> spreads row bits
+        # 0..3 over the 4-token groups, S<2,3,7> row bits 4..5 over group bits
+        # 1..2 (HIP's rotating pair S<2,2,8> leaves the b32 pair store 2-way
+        # and the b64 quad store 4-way conflicted).
         def _k_panel_view(kb, group):
             """k panel ``kb`` as (64, (group, BT/group)): same addresses either
             way -- group=4 is the MFMA A operand, group=2 the store pair."""
@@ -282,26 +369,15 @@ def compile_chunk_gated_delta_h_opt(
                 fx.make_composed_layout(
                     fx.static(fx.SwizzleType.get(4, 2, 4)),
                     fx.make_composed_layout(
-                        fx.static(fx.SwizzleType.get(2, 2, 8)),
+                        fx.static(fx.SwizzleType.get(*KP_SWZ_HI)),
                         fx.make_layout((64, (group, BT // group)), (BT, (1, group))),
                     ),
                 ),
             )
 
-        sK = [_k_panel_view(kb, 4) for kb in range(NUM_K_BLOCKS)]
-        sKw = [_k_panel_view(kb, 2) for kb in range(NUM_K_BLOCKS)]
-        # [V][K] transpose buffer: [rows][K] row-major + S<4,2,5>, the layout
-        # form of the hand-written ``k_group ^ (v & 0xF)`` scatter.
-        sHT = lds.ht.view(
-            fx.make_composed_layout(
-                fx.static(fx.SwizzleType.get(4, 2, 5)),
-                fx.make_layout((SNAP_ROUND_ROWS, K // 4, 4), (K, 4, 1)),
-            )
-        )
-
-        # Every LDS <-> register move here is one k_group (4 bf16 = one b64).
         cp_lds_x4 = fx.make_copy_atom(fx.UniversalCopy64b(), fx.BFloat16)
-        cp_lds_f32x4 = fx.make_copy_atom(fx.UniversalCopy128b(), fx.Float32)
+        cp_lds_x2 = fx.make_copy_atom(fx.UniversalCopy32b(), fx.BFloat16)
+        cp_lds_x1 = fx.make_copy_atom(fx.UniversalCopy16b(), fx.BFloat16)
 
         def _lds_read_x4(tile):
             return _load_vec(cp_lds_x4, tile, 4, fx.BFloat16)
@@ -309,63 +385,22 @@ def compile_chunk_gated_delta_h_opt(
         def _lds_write_x4(tile, vec4):
             _store_vec(cp_lds_x4, tile, vec4, 4, fx.BFloat16)
 
-        cp_lds_x2 = fx.make_copy_atom(fx.UniversalCopy32b(), fx.BFloat16)
-
-        # Scatter the token pair (2*pc, 2*pc+1) of K-row ``row`` into panel
-        # ``kb``, through the swizzled layout the GEMM2 A read uses.
-        def _k_panel_store_pair(kb, row, pc, v0, v1):
-            _store_vec(
-                cp_lds_x2,
-                fx.slice(sKw[kb], (row, (None, pc))),
-                fx.Vector.from_elements([v0, v1], dtype=fx.BFloat16),
-                2,
-                fx.BFloat16,
+        # 16x16x16 bf16 MFMA, lane l: A[l%16][(l//16)*4 + i], B[l%16][(l//16)*4
+        # + i] (B indexed (N, K)), C[(l//16)*4 + i][l%16].
+        def _mfma(a_bf16x4, b_bf16x4, c_f32x4):
+            return fx.Vector(
+                rocdl.mfma_f32_16x16x16bf16_1k(
+                    T.f32x4,
+                    [
+                        a_bf16x4.bitcast(fx.Int16),
+                        b_bf16x4.bitcast(fx.Int16),
+                        c_f32x4,
+                        0,
+                        0,
+                        0,
+                    ],
+                )
             )
-
-        # 16x16x16 bf16 MFMA (A/B bf16x4 = one b64, C f32x4) tiled over the 4
-        # waves along M. Its TV layout is the lane mapping assumed everywhere
-        # below: A[wid*16 + l%16][(l//16)*4 + v], B[l%16][(l//16)*4 + v] (zero
-        # wave stride), C[wid*16 + (l//16)*4 + v][l%16].
-        mma_atom = fx.make_mma_atom(fx.rocdl.MFMA(16, 16, 16, fx.BFloat16, fx.Float32))
-        tiled_mma = fx.make_tiled_mma(
-            mma_atom, fx.make_layout((NUM_WARPS, 1, 1), (1, 0, 0))
-        )
-        thr_cp_a = fx.make_tiled_copy_A(cp_lds_x4, tiled_mma).get_slice(tid)
-        thr_cp_b = fx.make_tiled_copy_B(cp_lds_x4, tiled_mma).get_slice(tid)
-
-        pS_w = thr_cp_a.partition_S(sW)  # GEMM1 A: ((4,1), 1, (4, NUM_K_BLOCKS))
-        pS_h = thr_cp_b.partition_S(sH)  # GEMM1 B: ((4,1), N_REPEAT, K_TILES)
-        pS_gv = thr_cp_b.partition_S(sGV)  # GEMM2 B: ((4,1), N_REPEAT, BT_TILES)
-
-        # ``retile`` is the copy-side view of the same registers (fx.gemm takes
-        # the mma-side one); A's K mode stays nested, the copy/B side is flat.
-        K_TILES_PER_BLOCK = 64 // 16
-        frag_w = tiled_mma.make_fragment_A(sW)
-        frag_h = tiled_mma.make_fragment_B(sH)
-        frag_gv = tiled_mma.make_fragment_B(sGV)
-        frag_k = [tiled_mma.make_fragment_A(v) for v in sK]
-        frag_w_rt = thr_cp_a.retile(frag_w)
-        frag_h_rt = thr_cp_b.retile(frag_h)
-        frag_gv_rt = thr_cp_b.retile(frag_gv)
-        # Accumulators: b_v (GEMM1) over (BT, BV), one h acc per 64-K block.
-        # ``fx.Vector(frag.load())`` reshapes NESTED -> flat (4,); keep it.
-        frag_bv = fx.make_rmem_tensor(
-            fx.tiled_mma_partition_shape(fx.MmaOperand.C, tiled_mma, (BT, BV)),
-            fx.Float32,
-        )
-        frag_h_accs = [
-            fx.make_rmem_tensor(
-                fx.tiled_mma_partition_shape(fx.MmaOperand.C, tiled_mma, (64, BV)),
-                fx.Float32,
-            )
-            for _ in range(NUM_K_BLOCKS)
-        ]
-
-        # load_vec_group is this thread's LOAD_VEC_WIDTH-wide K vector within a
-        # 64-K block, i.e. the global-view column coordinate.
-        load_row_in_batch = tid // THREADS_PER_ROW_64
-        load_vec_group = tid % THREADS_PER_ROW_64
-        load_col_group = load_vec_group * (LOAD_VEC_WIDTH // 4)
 
         if const_expr(IS_VARLEN):
             bos = _load_vec(cp_i32, fx.slice(cu_view, (i_n, None)), 1, fx.Int32)
@@ -394,13 +429,19 @@ def compile_chunk_gated_delta_h_opt(
 
         VEC = LOAD_VEC_WIDTH
 
-        # h: [B, NT, H, V, K] (VK) -- base = (boh*H + i_h) * V * K
-        SNAP_VEC = VEC if SNAPSHOT_DTYPE_BF16 else 4
+        # h: [B, NT, H, V, K] (VK) -- base = (boh*H + i_h) * V * K; one access is
+        # the 4 consecutive K a GEMM2 accumulator lane holds.
         h_view = _gview(
             h_tensor,
             (boh64 * H + i_h64) * (V * K),
-            (NT, V, K // SNAP_VEC, SNAP_VEC),
-            (H * V * K, K, SNAP_VEC, 1),
+            (NT, V, K // 4, 4),
+            (H * V * K, K, 4, 1),
+        )
+        h8_view = _gview(
+            h_tensor,
+            (boh64 * H + i_h64) * (V * K),
+            (NT, V, K // 8, 8),
+            (H * V * K, K, 8, 1),
         )
 
         # k: [B, T, Hg, K] -- base = (bos*Hg + i_h//(H//Hg)) * K
@@ -426,16 +467,32 @@ def compile_chunk_gated_delta_h_opt(
             w_base = (bos64 * H + i_h64) * K
             stride_v = H * V
             stride_w = H * K
+        # w / u / v_new are accessed as the 4 consecutive K (w) or V (u, v_new)
+        # of one token that a GEMM1 fragment / accumulator lane holds.
         w_view = _gview(w_tensor, w_base, (T_local, K // VEC, VEC), (stride_w, VEC, 1))
-        # u / v_new are accessed one element at a time, so their innermost mode
-        # is a single element rather than a vector.
-        u_view = _gview(v_tensor, v_base, (T_local, V, 1), (stride_v, 1, 1))
+        u_view = _gview(v_tensor, v_base, (T_local, V // 4, 4), (stride_v, 4, 1))
+        u8_view = _gview(v_tensor, v_base, (T_local, V // 8, 8), (stride_v, 8, 1))
 
         if const_expr(IS_VARLEN):
             vn_base = (i_h64 * t_flat64 + bos64) * V
         else:
             vn_base = ((i_n64 * H + i_h64) * t_flat64) * V
-        vn_view = _gview(v_new_tensor, vn_base, (T_local, V, 1), (V, 1, 1))
+        # Bounded at this sequence's last token: padded-token stores are dropped
+        # by the buffer range check instead of an exec-mask branch.
+        vn_view = _gview(
+            v_new_tensor,
+            vn_base,
+            (T_local, V // 4, 4),
+            (V, 4, 1),
+            num_records_bytes=(vn_base + fx.Int64(T_local) * V) * 2,
+        )
+        vn8_view = _gview(
+            v_new_tensor,
+            vn_base,
+            (T_local, V // 8, 8),
+            (V, 8, 1),
+            num_records_bytes=(vn_base + fx.Int64(T_local) * V) * 2,
+        )
 
         # h0/ht: the [V, K] state slot for this (state, head), K split into the
         # 4 contiguous elements of one state vector access.
@@ -471,23 +528,138 @@ def compile_chunk_gated_delta_h_opt(
                 (H * K, 1, 1),
             )
 
-        lane_n = lane % 16
-        lane_m_base = lane // 16
-        # The k_group this lane owns in a 64-K panel; the 4 warps cover all 16.
-        row_block = wid * 4 + lane_m_base
+        # Per-lane coordinates. GEMM1 runs transposed (b_v^T = h^T w^T): lane
+        # (q, n) of token group wt owns token wt*16+n and, in V tile mt, V
+        # columns q*VW + 4*mt + [0,4) with VW = BV/4, i.e. VW contiguous columns
+        # per token -- u / v_new move as BV/32 dwordx4 (one dwordx2 at BV=16)
+        # instead of BV/16 dwordx2. Tile row r (A operand lane n = r) is V
+        # column (r // 4)*VW + 4*mt + r % 4. The permutation only regroups the
+        # independent output columns, every accumulator keeps its K order.
+        # GEMM2 keeps K rows split across groups: lane (q, n) owns K = kb*64 +
+        # wt*16 + 4q + [0,4) of V column nr*16 + n.
+        tok_loc = wt * 16 + lane_n
+        kgrp = wt * 4 + lane_q  # this lane's k_group inside a 64-K block
+        VW = 4 * N_REPEAT
+        uv_grp = i_v * (BV // 4) + lane_q  # BV=16: the lane's 4-wide V group
+        uv8_grp = i_v * (BV // 8) + lane_q * (VW // 8)  # BV>=32: first 8-wide group
+        g1_v = (lane_n // 4) * VW + lane_n % 4  # + 4*mt: GEMM1 A row's V column
+        # w panel of this token group; GEMM1 B read of token lane_n.
+        wp_base = wt * 16 * (K // 4)
+        wp_r_cell = [
+            wp_base + lane_n * (K // 4) + ((kt * 4 + lane_q) ^ lane_n)
+            for kt in range(K_TILES)
+        ]
+        # gv cell (token group tg, V column v) at tg*BV + (v ^ (tg & 3) ^
+        # (((v >> 4) & 3) << 2)); GEMM2's B read of V column nr*16 + n.
+        gv_r_cells = [
+            lane_q * BV + nr * 16 + ((lane_n ^ lane_q) ^ (4 * (nr & 3)))
+            for nr in range(N_REPEAT)
+        ]  # + kt*4*BV
+        gv_tg = wt * 4 + lane_n // 4
+        k_vec_group_pf = lane & 7
+        k_row_base_pf = k_vec_group_pf * 8
+        k_pair_col_pf = wt * 8 + (lane >> 3)
+        k_t0_pf = k_pair_col_pf * 2
+        k_t1_pf = k_t0_pf + 1
+        # Quad k staging (QUAD_K_STORES): wave wt owns 64-K block wt // 2 and
+        # token quads (wt % 2)*8 + lane // 8 (tokens 4*quad + [0,4)); lane % 8
+        # picks the 8-K group, so every dwordx4 load row is 128 contiguous bytes
+        # and every K row of the quad goes out as one b64 4-token group.
+        kq_oct = lane & 7
+        kq_quad = (wt % 2) * 8 + (lane >> 3)
+        kq_row0 = (wt // 2) * 64 + kq_oct * 8
+        kq_col = (wt // 2) * 8 + kq_oct
+        H_ACC_ELEMS = N_REPEAT * 4
 
         # The [V, K] state cell shared by the h0 load and the ht store.
         def _state_coord(kb, slot):
-            return i_v * BV + slot * 16 + lane_n, kb * 16 + row_block
+            return i_v * BV + slot * 16 + lane_n, kb * 16 + kgrp
 
-        for kb in range_constexpr(NUM_K_BLOCKS):
-            frag_h_accs[kb].fill(0.0)
+        # One chunk loop per wave set; ``role`` is the set and also the 64-K
+        # block this wave accumulates in GEMM2.
+        def _run(role):
+            gemm1 = role == 0
+            kb = role
+            sK = _k_panel_view(kb, 4)
+            sKw = [_k_panel_view(j, 2) for j in range(NUM_K_BLOCKS)]
+            # Both 64-K panels as one (K, (4, BT/4)) view for the quad store:
+            # panel kb holds K rows kb*64 + [0,64) (the swizzles only touch row
+            # bits 0..5).
+            sKq = fx.make_view(
+                lds.kp.ptr,
+                fx.make_composed_layout(
+                    fx.static(fx.SwizzleType.get(4, 2, 4)),
+                    fx.make_composed_layout(
+                        fx.static(fx.SwizzleType.get(*KP_SWZ_HI)),
+                        fx.make_layout((K, (4, BT // 4)), (BT, (1, 4))),
+                    ),
+                ),
+            )
+            # hp cells (G, v) (layout at HP_CELLS): write G = kb*16 + kgrp, read
+            # G = kt*4 + lane_q; (G >> 1) & 15 folds to per-lane constants.
+            def _hp_v(v):
+                return v ^ (((v >> 4) & 3) << 2)
 
-        # h0 is [V, K], so 4 consecutive K are one buffer_load_dwordx4.
-        if const_expr(USE_INITIAL_STATE):
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                for slot in range_constexpr(N_REPEAT):
-                    h0_col, h0_kgroup = _state_coord(kb, slot)
+            hp_w_cells = [
+                (kb * 16 + kgrp) * BV
+                + nr * 16
+                + ((lane_n ^ ((kb * 8 + kgrp // 2) & 15)) ^ (4 * (nr & 3)))
+                for nr in range(N_REPEAT)
+            ]
+            hp_r_cells = [
+                [
+                    (kt * 4 + lane_q) * BV
+                    + (_hp_v(g1_v + 4 * mt) ^ ((kt * 2 + lane_q // 2) & 15))
+                    for mt in range(N_REPEAT)
+                ]
+                for kt in range(K_TILES)
+            ]
+
+            # Gated-v_new scatter: element (token, V column q*VW + 4*mt + j).
+            def _gv_w_cell(mt, j):
+                v = lane_q * VW + 4 * mt + j
+                vs = (v ^ (lane_n // 4)) ^ (((v >> 4) & 3) << 2)
+                return (gv_tg * BV + vs) * 4 + lane_n % 4
+
+            gv_w_cells = [
+                [_gv_w_cell(mt, j) for j in range(4)] for mt in range(N_REPEAT)
+            ]
+            # w loads: token 4j + lane_q of the group, 8 K at 8*lane_n.
+            w_tok = [j * 4 + lane_q for j in range(4)]
+            wp_w_cell = [
+                [
+                    wp_base + w_tok[j] * (K // 4) + ((2 * lane_n + h) ^ w_tok[j])
+                    for h in range(2)
+                ]
+                for j in range(4)
+            ]
+            # Snapshot copy-out: lane (row, 8 K at 8*lane_n) reads k_groups
+            # 2*lane_n, 2*lane_n + 1 of that V row; 16 rows per pass.
+            snap_row = [s * 16 + wt * 4 + lane // 16 for s in range(N_REPEAT)]
+            snap_cell = [
+                [
+                    (2 * lane_n + h) * BV + ((snap_row[s] ^ (4 * (s & 3))) ^ lane_n)
+                    for h in range(2)
+                ]
+                for s in range(N_REPEAT)
+            ]
+
+            # Scatter the token pair (2*pc, 2*pc+1) of K-row ``row`` into panel
+            # ``j``, through the swizzled layout the GEMM2 A read uses.
+            def _k_panel_store_pair(j, row, pc, v0, v1):
+                _store_vec(
+                    cp_lds_x2,
+                    fx.slice(sKw[j], (row, (None, pc))),
+                    fx.Vector.from_elements([v0, v1], dtype=fx.BFloat16),
+                    2,
+                    fx.BFloat16,
+                )
+
+            h_acc = [fx.Vector.filled((4,), 0.0, fx.Float32) for _ in range(N_REPEAT)]
+            # h0 is [V, K], so 4 consecutive K are one buffer_load_dwordx4.
+            if const_expr(USE_INITIAL_STATE):
+                for nr in range_constexpr(N_REPEAT):
+                    h0_col, h0_kgroup = _state_coord(kb, nr)
                     loaded_vec = _load_vec(
                         cp_state_x4,
                         fx.slice(h0_view, (h0_col, h0_kgroup, None)),
@@ -496,323 +668,330 @@ def compile_chunk_gated_delta_h_opt(
                     )
                     if const_expr(STATE_DTYPE_BF16):
                         loaded_vec = loaded_vec.to(fx.Float32)
-                    _acc_cell = frag_h_accs[kb][None, None, slot]
-                    _acc_cell.store(fx.Vector(_acc_cell.load()) + loaded_vec)
+                    h_acc[nr] = h_acc[nr] + loaded_vec
 
-        # Pipelined chunk loop: the prologue stages chunk 0's w/k, then each
-        # iteration prefetches the next chunk's w/k and publishes it at the end.
-        GEMM1_PF_SPLIT = 1
-        k_vec_group_pf = lane & 7
-        k_row_base_pf = k_vec_group_pf * 8
-        k_pair_col_pf = wid * 8 + (lane >> 3)
-        k_t0_pf = k_pair_col_pf * 2
-        k_t1_pf = k_t0_pf + 1
-
-        # Load and store are split so the main loop can issue the loads early;
-        # ``row_base=None`` is chunk 0 (absolute row == in-chunk row).
-        def _load_w_rows(row_base=None):
-            rows = []
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                for batch in range_constexpr(NUM_LOAD_BATCHES_64):
-                    row = batch * ROWS_PER_BATCH_64 + load_row_in_batch
-                    abs_row = row if row_base is None else row_base + row
-                    wvec = _load_vec(
-                        cp_bf16x8,
-                        fx.slice(
-                            w_view, (_clamp_row(abs_row), kb * 8 + load_vec_group, None)
-                        ),
-                        LOAD_VEC_WIDTH,
-                        fx.BFloat16,
-                    )
-                    rows.append((kb, row, wvec))
-            return rows
-
-        def _store_w_rows(rows):
-            for kb, row, wvec in rows:
-                _lds_write_x4(
-                    fx.slice(sW, (row, (None, load_col_group, kb))),
-                    wvec.shuffle(wvec, [0, 1, 2, 3]),
-                )
-                _lds_write_x4(
-                    fx.slice(sW, (row, (None, load_col_group + 1, kb))),
-                    wvec.shuffle(wvec, [4, 5, 6, 7]),
-                )
-
-        def _load_k_pairs(row_base=None):
-            t0 = k_t0_pf if row_base is None else row_base + k_t0_pf
-            t1 = k_t1_pf if row_base is None else row_base + k_t1_pf
-            safe_t0 = _clamp_row(t0)
-            safe_t1 = _clamp_row(t1)
-            pairs = []
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                k_vec_col = kb * 8 + k_vec_group_pf
-                kvec_t0 = _load_vec(
-                    cp_bf16x8,
-                    fx.slice(k_view, (safe_t0, k_vec_col, None)),
-                    LOAD_VEC_WIDTH,
-                    fx.BFloat16,
-                )
-                kvec_t1 = _load_vec(
-                    cp_bf16x8,
-                    fx.slice(k_view, (safe_t1, k_vec_col, None)),
-                    LOAD_VEC_WIDTH,
-                    fx.BFloat16,
-                )
-                pairs.append((kb, kvec_t0, kvec_t1))
-            return pairs
-
-        def _store_k_pairs(pairs):
-            for kb, kvec_t0, kvec_t1 in pairs:
-                for i in range_constexpr(LOAD_VEC_WIDTH):
-                    _k_panel_store_pair(
-                        kb, k_row_base_pf + i, k_pair_col_pf, kvec_t0[i], kvec_t1[i]
-                    )
-
-        c_zero = fx.Int64(0)
-        c_one = fx.Int64(1)
-        nt_idx = fx.Int64(NT)
-
-        # PROLOGUE: stage chunk 0's w/k under a block-uniform NT>0 guard -- an
-        # empty varlen sequence has bos == T_flat, so its clamped w/k address
-        # would run past the input, and skipping is correct since the loop then
-        # runs 0 times. Closures keep views/atoms out of the scf.if state.
-        has_work = NT > 0
-        if has_work:
-            _store_w_rows(_load_w_rows())
-            _store_k_pairs(_load_k_pairs())
-            gpu.barrier()
-
-        # Loop-carried state: scf.for wants plain values, so each accumulator
-        # fragment enters and leaves the body as one flat vector.
-        h_accs_init = [frag_h_accs[kb].load() for kb in range_constexpr(NUM_K_BLOCKS)]
-        H_ACC_ELEMS = N_REPEAT * 4
-
-        for i_t, state in range(c_zero, nt_idx, c_one, init=h_accs_init):
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                frag_h_accs[kb].store(fx.Vector(state[kb], (H_ACC_ELEMS,), fx.Float32))
-            # ``i_t`` is the raw scf.for induction variable (untyped i64) and
-            # must be wrapped before any arithmetic.
-            i_t_i32 = fx.Int32(i_t)
-
-            # Absolute token row of MFMA C element ``elem_i``; ``i_t_i32`` is a
-            # default arg (ruff B023), only called while tracing this chunk.
-            def _bt_abs_row(elem_i, i_t_i32=i_t_i32):
-                return i_t_i32 * BT + wid * 16 + lane_m_base * 4 + elem_i
-
-            def _snap_stage_round(rnd):
-                for kb in range_constexpr(NUM_K_BLOCKS):
-                    for slot in range_constexpr(SNAP_ROUND_SLOTS):
-                        acc_j = rnd * SNAP_ROUND_SLOTS + slot
-                        acc_val = fx.Vector(frag_h_accs[kb][None, None, acc_j].load())
-                        _store_vec(
-                            cp_lds_f32x4,
-                            fx.slice(
-                                sHT, (slot * 16 + lane_n, kb * 16 + row_block, None)
-                            ),
-                            acc_val,
-                            4,
-                            fx.Float32,
-                        )
-
-            def _snap_flush_round(rnd, i_t_i32=i_t_i32):
-                K_VECS4 = K // 4
-                NUM_VECS = SNAP_ROUND_ROWS * K_VECS4
-                for vbase in range_constexpr(0, NUM_VECS, BLOCK_THREADS):
-                    vec_idx = vbase + tid
-                    kv = vec_idx % K_VECS4
-                    v_loc = vec_idx // K_VECS4
-                    val = _load_vec(
-                        cp_lds_f32x4, fx.slice(sHT, (v_loc, kv, None)), 4, fx.Float32
-                    )
-                    v_global = i_v * BV + rnd * SNAP_ROUND_ROWS + v_loc
-                    _store_vec(
-                        cp_snapshot_x4,
-                        fx.slice(h_view, (i_t_i32, v_global, kv, None)),
-                        val,
-                        4,
-                        fx.Float32,
-                    )
-
-            # Stage h_accs into the h_state panels (GEMM1 B operand) and the
-            # [V][K] transpose buffer (b128 HBM store).
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                for acc_j in range_constexpr(N_REPEAT):
-                    acc_val = fx.Vector(frag_h_accs[kb][None, None, acc_j].load())
-                    acc_bf16 = _f32x4_to_bf16x4(acc_val)
-                    hp_col = acc_j * 16 + lane_n
-                    _lds_write_x4(
-                        fx.slice(sH, (hp_col, (None, row_block, kb))), acc_bf16
-                    )
-
-                    if const_expr(SNAPSHOT_DTYPE_BF16):
-                        # The sHT swizzle breaks bank conflicts on this scatter
-                        # write while keeping a k_group contiguous -> one b64.
-                        _lds_write_x4(
-                            fx.slice(sHT, (hp_col, kb * 16 + row_block, None)), acc_bf16
-                        )
-
-            if const_expr(not SNAPSHOT_DTYPE_BF16):
-                _snap_stage_round(0)
-
-            # w/k for this chunk already in LDS (prologue or prev GEMM2 end).
-            gpu.barrier()
-
-            next_chunk_end = (i_t_i32 + 1) * BT
-            last_idx_raw = (next_chunk_end < T_local).select(
-                next_chunk_end, T_local
-            ) - 1
-
-            # Issue every u / g load before GEMM1 so the 64-MFMA chain hides the
-            # latency; left alone LLVM sinks them into the middle of GEMM1.
-            u_cols = [i_v * BV + idx * 16 + lane_n for idx in range(N_REPEAT)]
-            u_prefetch = []  # N_REPEAT x 4 bf16 scalars
-            for idx in range_constexpr(N_REPEAT):
-                for elem_i in range_constexpr(4):
-                    safe_u_row = _clamp_row(_bt_abs_row(elem_i))
-                    u_prefetch.append(
+            # -- Per-chunk operand loads. Each is issued one chunk ahead and
+            # rides the loop-carried state, so a whole chunk-step hides it.
+            def _load_k_pair(chunk_i32):
+                """Token pair (t0, t1) x 8 K per 64-K block, for the kp scatter."""
+                safe_t0 = _clamp_row(chunk_i32 * BT + k_t0_pf)
+                safe_t1 = _clamp_row(chunk_i32 * BT + k_t1_pf)
+                parts = []
+                for j in range_constexpr(NUM_K_BLOCKS):
+                    k_vec_col = j * 8 + k_vec_group_pf
+                    parts.append(
                         _load_vec(
-                            cp_bf16,
-                            fx.slice(u_view, (safe_u_row, u_cols[idx], None)),
-                            1,
+                            cp_bf16x8,
+                            fx.slice(k_view, (safe_t0, k_vec_col, None)),
+                            VEC,
                             fx.BFloat16,
                         )
                     )
+                    parts.append(
+                        _load_vec(
+                            cp_bf16x8,
+                            fx.slice(k_view, (safe_t1, k_vec_col, None)),
+                            VEC,
+                            fx.BFloat16,
+                        )
+                    )
+                return _concat(parts)
 
-            if const_expr(USE_G):
-                g_last = _load_vec(
-                    cp_f32, fx.slice(g_view, (last_idx_raw, None)), 1, fx.Float32
-                )
-                g_row_pf = []
-                for elem_i in range_constexpr(4):
-                    abs_row = _bt_abs_row(elem_i)
-                    in_bounds = abs_row < T_local
-                    safe_row = in_bounds.select(abs_row, 0)
-                    g_row_pf.append(
-                        (
-                            _load_vec(
-                                cp_f32,
-                                fx.slice(g_view, (safe_row, None)),
-                                1,
-                                fx.Float32,
+            def _load_k_quad(chunk_i32):
+                """Tokens 4*quad + [0,4) x the lane's 8 K, for the quad store."""
+                return _concat(
+                    [
+                        _load_vec(
+                            cp_bf16x8,
+                            fx.slice(
+                                k_view,
+                                (_clamp_row(chunk_i32 * BT + kq_quad * 4 + d), kq_col, None),
                             ),
-                            in_bounds,
+                            VEC,
+                            fx.BFloat16,
                         )
+                        for d in range(4)
+                    ]
+                )
+
+            def _store_k_quad(k_vec):
+                parts = _split(k_vec, VEC)
+                for i in range_constexpr(VEC):
+                    _lds_write_x4(
+                        fx.slice(sKq, (kq_row0 + i, (None, kq_quad))),
+                        fx.Vector.from_elements(
+                            [parts[d][i] for d in range(4)], dtype=fx.BFloat16
+                        ),
                     )
 
-            # -- GEMM1: b_v = w @ h_state, with the w_next prefetch interleaved.
-            frag_bv.fill(0.0)
-
-            # One 64-K block, one fx.gemm per 16-K tile: the K-tiles stay
-            # individually addressable for the w_next split and sched_barrier.
-            def _gemm1_kblock(kb):
-                for ks in range_constexpr(K_STEPS_PER_BLOCK):
-                    for half in range_constexpr(K_STEP // 16):
-                        kj = ks * (K_STEP // 16) + half
-                        kt = kb * K_TILES_PER_BLOCK + kj
-                        fx.copy(
-                            cp_lds_x4,
-                            pS_w[None, None, (kj, kb)],
-                            frag_w_rt[None, None, kt],
+            def _store_k_pair(k_vec):
+                parts = _split(k_vec, VEC)
+                for j in range_constexpr(NUM_K_BLOCKS):
+                    kvec_t0, kvec_t1 = parts[2 * j], parts[2 * j + 1]
+                    for i in range_constexpr(VEC):
+                        _k_panel_store_pair(
+                            j, k_row_base_pf + i, k_pair_col_pf, kvec_t0[i], kvec_t1[i]
                         )
-                        fx.copy(
-                            cp_lds_x4, pS_h[None, None, kt], frag_h_rt[None, None, kt]
+
+            _load_k = _load_k_quad if QUAD_K_STORES else _load_k_pair
+            _store_k = _store_k_quad if QUAD_K_STORES else _store_k_pair
+
+            def _load_w(chunk_i32):
+                """The token group's w rows, 4 rows x 256 B per dwordx4."""
+                parts = []
+                for j in range_constexpr(4):
+                    row = _clamp_row(chunk_i32 * BT + wt * 16 + w_tok[j])
+                    parts.append(
+                        _load_vec(
+                            cp_bf16x8,
+                            fx.slice(w_view, (row, lane_n, None)),
+                            VEC,
+                            fx.BFloat16,
                         )
-                        fx.gemm(
-                            tiled_mma,
-                            frag_bv,
-                            frag_w[None, None, (kj, kb)],
-                            frag_h[None, None, kt],
-                            frag_bv,
-                        )
-                    # gfx942: keeps LLVM from clustering the per-ks b_frag
-                    # ds_read across iterations (LDS port back-pressure).
-                    if const_expr(SCHED_GFX942):
-                        rocdl.sched_barrier(rocdl.mask_mfma)
-
-            for kb in range_constexpr(GEMM1_PF_SPLIT):
-                _gemm1_kblock(kb)
-
-            next_i_t = i_t_i32 + 1
-            next_chunk_base = next_i_t * BT
-            w_next = _load_w_rows(next_chunk_base)
-
-            # Remaining K-blocks; their MFMA hide the u/g/w_next HBM latency.
-            for kb in range_constexpr(GEMM1_PF_SPLIT, NUM_K_BLOCKS):
-                _gemm1_kblock(kb)
-
-            if const_expr(not SNAPSHOT_DTYPE_BF16):
-                _snap_flush_round(0)
-
-            # WAR barrier: GEMM1 is done reading the h_state panels, so gated_v
-            # may now overwrite panel 1.
-            gpu.barrier()
-
-            if const_expr(SNAP_ROUNDS > 1):
-                _snap_stage_round(1)
-
-            if const_expr(USE_G):
-                exp_g_last = _fast_exp(g_last)
-                gate_elems = []
-                for elem_i in range_constexpr(4):
-                    g_row_val, in_bounds = g_row_pf[elem_i]
-                    gate = _fast_exp(g_last - g_row_val)
-                    gate_elems.append(in_bounds.select(gate, fx.Float32(0.0)))
-                gate_vec = fx.Vector.from_elements(gate_elems, dtype=fx.Float32)
-            else:
-                # Padding rows must be masked or their v_new reaches GEMM2 and
-                # corrupts the state; USE_G gets this free via gate=0.
-                mask_elems = []
-                for elem_i in range_constexpr(4):
-                    in_bounds = _bt_abs_row(elem_i) < T_local
-                    mask_elems.append(
-                        in_bounds.select(fx.Float32(1.0), fx.Float32(0.0))
                     )
-                gate_vec = fx.Vector.from_elements(mask_elems, dtype=fx.Float32)
+                return _concat(parts)
 
-            for idx in range_constexpr(N_REPEAT):
-                bv_val = fx.Vector(frag_bv[None, None, idx].load())
-                u_f32_elems = []
-                for elem_i in range_constexpr(4):
-                    u_f32_elems.append(u_prefetch[idx * 4 + elem_i].to(fx.Float32))
-                u_f32 = fx.Vector.from_elements(u_f32_elems, dtype=fx.Float32)
-                vn_val = u_f32 - bv_val
+            def _store_w(w_vec):
+                parts = _split(w_vec, VEC)
+                for j in range_constexpr(4):
+                    for h in range_constexpr(2):
+                        _lds_write_x4(
+                            fx.slice(sWP, (wp_w_cell[j][h], None)),
+                            parts[j].shuffle(
+                                parts[j], [4 * h, 4 * h + 1, 4 * h + 2, 4 * h + 3]
+                            ),
+                        )
 
-                if const_expr(SAVE_NEW_VALUE):
-                    vn_bf16 = _f32x4_to_bf16x4(vn_val)
-                    for elem_i in range_constexpr(4):
-                        vn_bt_row = _bt_abs_row(elem_i)
-                        if vn_bt_row < T_local:
-                            bf16_v = vn_bf16[elem_i]
-                            _store_vec(
-                                cp_bf16,
-                                fx.slice(vn_view, (vn_bt_row, u_cols[idx], None)),
-                                bf16_v,
-                                1,
+            # u for set 0 (dummy for set 1); g = (g[token], g[last token]),
+            # set 1 only needs the latter for the decay.
+            def _load_ug(chunk_i32):
+                row = _clamp_row(chunk_i32 * BT + tok_loc)
+                if const_expr(gemm1 and N_REPEAT == 1):
+                    u_vec = _load_vec(
+                        cp_bf16x4, fx.slice(u_view, (row, uv_grp, None)), 4, fx.BFloat16
+                    )
+                elif const_expr(gemm1):
+                    u_vec = _concat(
+                        [
+                            _load_vec(
+                                cp_bf16x8,
+                                fx.slice(u8_view, (row, uv8_grp + c, None)),
+                                8,
                                 fx.BFloat16,
                             )
+                            for c in range_constexpr(VW // 8)
+                        ]
+                    )
+                else:
+                    u_vec = fx.Vector.filled((2,), 0.0, fx.BFloat16)
+                if const_expr(USE_G):
+                    chunk_end = (chunk_i32 + 1) * BT
+                    last_row = (chunk_end < T_local).select(chunk_end, T_local) - 1
+                    g_last_v = _load_vec(
+                        cp_f32, fx.slice(g_view, (last_row, None)), 1, fx.Float32
+                    )
+                    if const_expr(gemm1):
+                        g_tok_v = _load_vec(
+                            cp_f32, fx.slice(g_view, (row, None)), 1, fx.Float32
+                        )
+                    else:
+                        g_tok_v = g_last_v
+                    g_vec = fx.Vector.from_elements(
+                        [g_tok_v, g_last_v], dtype=fx.Float32
+                    )
+                else:
+                    g_vec = fx.Vector.filled((2,), 0.0, fx.Float32)
+                return u_vec, g_vec
 
-                gated_val = vn_val * gate_vec
-                gv_col = idx * 16 + lane_n
-                _lds_write_x4(
-                    fx.slice(sGV, (gv_col, (None, row_block))),
-                    _f32x4_to_bf16x4(gated_val),
-                )
+            def _store_hp(h_bf16):
+                for nr in range_constexpr(N_REPEAT):
+                    _lds_write_x4(
+                        fx.slice(sHP, (hp_w_cells[nr], None)), h_bf16[nr]
+                    )
 
-            # Prefetch the next chunk's k; overlaps the barrier + h store below.
-            k_next = _load_k_pairs(next_chunk_base)
+            # h -> GEMM1 operand panel, every wave its own K rows. At BV=16 the
+            # per-lane replay of the 4-value store is short enough to be
+            # if-converted into always-run selects, so it takes the wave-
+            # uniform branch instead (which costs a probe/ballot round trip at
+            # larger BV, where the per-lane replay is a real skip branch).
+            def _stage_h():
+                if const_expr(N_REPEAT == 1):
+                    _store_hp(_bf16_values(list(h_acc)))
+                else:
+                    _emit_bf16(list(h_acc), _store_hp)
 
-            if const_expr(USE_G):
-                for kb in range_constexpr(NUM_K_BLOCKS):
+            c_zero = fx.Int64(0)
+            c_one = fx.Int64(1)
+            nt_idx = fx.Int64(NT)
+
+            # PROLOGUE: chunk 0's operands under a block-uniform NT>0 guard --
+            # an empty varlen sequence has bos == T_flat, so its clamped
+            # addresses would run past the input, and the loop runs 0 times.
+            has_work = NT > 0
+            k_n = 2 if gemm1 else NUM_K_BLOCKS * 2 * VEC
+            u_n = N_REPEAT * 4 if gemm1 else 2
+            k_pf = fx.Vector.filled((k_n,), 0.0, fx.BFloat16)
+            u_pf = fx.Vector.filled((u_n,), 0.0, fx.BFloat16)
+            g_pf = fx.Vector.filled((2,), 0.0, fx.Float32)
+            if has_work:
+                if const_expr(not gemm1):
+                    _store_w(_load_w(fx.Int32(0)))
+                    k_pf = _load_k(fx.Int32(0))
+                u_pf, g_pf = _load_ug(fx.Int32(0))
+            _stage_h()
+
+            # Loop-carried state: scf.for wants plain values, so the
+            # accumulators enter and leave the body as one flat vector.
+            # Iteration i finds h_i and w_i staged in LDS and k_i / u_i / g_i in
+            # registers, and stages h_{i+1} / w_{i+1} right behind its GEMM2.
+            for i_t, state in range(
+                c_zero, nt_idx, c_one, init=[_concat(h_acc), k_pf, u_pf, g_pf]
+            ):
+                h_in = _split(fx.Vector(state[0], (H_ACC_ELEMS,), fx.Float32), 4)
+                for nr in range_constexpr(N_REPEAT):
+                    h_acc[nr] = h_in[nr]
+                k_cur = fx.Vector(state[1], (k_n,), fx.BFloat16)
+                u_cur = _split(fx.Vector(state[2], (u_n,), fx.BFloat16), 4)
+                g_cur = fx.Vector(state[3], (2,), fx.Float32)
+                # ``i_t`` is the raw scf.for induction variable (untyped i64)
+                # and must be wrapped before any arithmetic.
+                i_t_i32 = fx.Int32(i_t)
+                next_i_t = i_t_i32 + 1
+
+                # RAW: GEMM1 reads every wave's h rows and the w panel. Also the
+                # WAR fence for kp / gv: all waves are past the previous GEMM2.
+                gpu.barrier()
+
+                # Loads before stores: the in-order vmcnt makes any later wait
+                # on a load also wait on the stores issued ahead of it.
+                if const_expr(not gemm1):
+                    w_nx = _load_w(next_i_t)
+                    _store_k(k_cur)
+                    k_nx = _load_k(next_i_t)
+                    if const_expr(SNAPSHOT_DTYPE_BF16):
+                        # Whole [V][K] rows out of the h panel, 1 KB per dwordx4.
+                        for sn in range_constexpr(N_REPEAT):
+                            lo = _lds_read_x4(fx.slice(sHP, (snap_cell[sn][0], None)))
+                            hi = _lds_read_x4(fx.slice(sHP, (snap_cell[sn][1], None)))
+                            _store_vec(
+                                cp_bf16x8,
+                                fx.slice(
+                                    h8_view,
+                                    (i_t_i32, i_v * BV + snap_row[sn], lane_n, None),
+                                ),
+                                lo.shuffle(hi, [0, 1, 2, 3, 4, 5, 6, 7]),
+                                VEC,
+                                fx.BFloat16,
+                            )
+                else:
+                    k_nx = k_cur
+                if const_expr(not SNAPSHOT_DTYPE_BF16):
                     for nr in range_constexpr(N_REPEAT):
-                        acc_cell = frag_h_accs[kb][None, None, nr]
-                        acc_cell.store(fx.Vector(acc_cell.load()) * exp_g_last)
+                        _store_vec(
+                            cp_snapshot_x4,
+                            fx.slice(
+                                h_view,
+                                (
+                                    i_t_i32,
+                                    i_v * BV + nr * 16 + lane_n,
+                                    kb * 16 + kgrp,
+                                    None,
+                                ),
+                            ),
+                            h_acc[nr],
+                            4,
+                            snap_num,
+                        )
 
-            # Per-K decay: h[v, k] *= exp(gk_last[k]) at chunk end.
-            if const_expr(USE_GK):
-                for kb in range_constexpr(NUM_K_BLOCKS):
+                if const_expr(USE_G):
+                    g_last = g_cur[1]
+                    exp_g_last = _fast_exp(g_last)
+
+                if const_expr(gemm1):
+                    # -- GEMM1^T: b_v^T[v, t] = sum_k h[k, v] w[t, k], K tiles in
+                    # the reference order so every accumulator rounds the same;
+                    # K-tile-major so the V tiles' chains interleave in the pipe.
+                    b_frags = [
+                        _lds_read_x4(fx.slice(sWP, (wp_r_cell[kt], None)))
+                        for kt in range(K_TILES)
+                    ]
+                    bv = [
+                        fx.Vector.filled((4,), 0.0, fx.Float32) for _ in range(N_REPEAT)
+                    ]
+                    for kt in range_constexpr(K_TILES):
+                        for mt in range_constexpr(N_REPEAT):
+                            a_frag = _lds_read_x4(
+                                fx.slice(sHP, (hp_r_cells[kt][mt], None))
+                            )
+                            bv[mt] = _mfma(a_frag, b_frags[kt], bv[mt])
+
+                    tok_abs = i_t_i32 * BT + tok_loc
+                    in_bounds = tok_abs < T_local
+                    if const_expr(USE_G):
+                        gate = in_bounds.select(
+                            _fast_exp(g_last - g_cur[0]), fx.Float32(0.0)
+                        )
+                    else:
+                        # Padding rows must be masked or their v_new reaches
+                        # GEMM2 and corrupts the state; USE_G gets this via gate=0.
+                        gate = in_bounds.select(fx.Float32(1.0), fx.Float32(0.0))
+
+                    vn_vals = [
+                        u_cur[mt].to(fx.Float32) - bv[mt] for mt in range(N_REPEAT)
+                    ]
+                    gated_vals = [vn * gate for vn in vn_vals]
+
+                    def _store_vn_gv(cvt, tok_abs=tok_abs):
+                        if const_expr(SAVE_NEW_VALUE and N_REPEAT == 1):
+                            _store_vec(
+                                cp_bf16x4,
+                                fx.slice(vn_view, (tok_abs, uv_grp, None)),
+                                cvt[1],
+                                4,
+                                fx.BFloat16,
+                            )
+                        elif const_expr(SAVE_NEW_VALUE):
+                            vn_all = _concat(cvt[N_REPEAT:])
+                            for c in range_constexpr(VW // 8):
+                                _store_vec(
+                                    cp_bf16x8,
+                                    fx.slice(vn8_view, (tok_abs, uv8_grp + c, None)),
+                                    vn_all.shuffle(vn_all, list(range(8 * c, 8 * c + 8))),
+                                    8,
+                                    fx.BFloat16,
+                                )
+                        for mt in range_constexpr(N_REPEAT):
+                            for j in range_constexpr(4):
+                                _store_vec(
+                                    cp_lds_x1,
+                                    fx.slice(sGV1, (gv_w_cells[mt][j], None)),
+                                    cvt[mt][j],
+                                    1,
+                                    fx.BFloat16,
+                                )
+
+                    # gated = v_new * gate carries every NaN of v_new: the probe.
+                    if const_expr(SAVE_NEW_VALUE):
+                        _emit_bf16(gated_vals + vn_vals, _store_vn_gv, probe=gated_vals)
+                    else:
+                        _emit_bf16(gated_vals, _store_vn_gv)
+
+                # RAW: GEMM2 reads every wave's gated tokens and the k panels.
+                gpu.barrier()
+
+                if const_expr(USE_G):
+                    for nr in range_constexpr(N_REPEAT):
+                        h_acc[nr] = h_acc[nr] * exp_g_last
+
+                # Per-K decay: h[v, k] *= exp(gk_last[k]) at chunk end.
+                if const_expr(USE_GK):
+                    next_chunk_end = (i_t_i32 + 1) * BT
+                    last_idx_raw = (next_chunk_end < T_local).select(
+                        next_chunk_end, T_local
+                    ) - 1
                     gk_elems = []
                     for elem_i in range_constexpr(4):
-                        global_k = kb * 64 + wid * 16 + lane_m_base * 4 + elem_i
+                        global_k = kb * 64 + wt * 16 + lane_q * 4 + elem_i
                         gk_raw = _load_vec(
                             cp_f32,
                             fx.slice(gk_view, (last_idx_raw, global_k, None)),
@@ -822,97 +1001,63 @@ def compile_chunk_gated_delta_h_opt(
                         gk_elems.append(_fast_exp(gk_raw))
                     gk_vec = fx.Vector.from_elements(gk_elems, dtype=fx.Float32)
                     for nr in range_constexpr(N_REPEAT):
-                        acc_cell = frag_h_accs[kb][None, None, nr]
-                        acc_cell.store(fx.Vector(acc_cell.load()) * gk_vec)
+                        h_acc[nr] = h_acc[nr] * gk_vec
+                # The last reads of this chunk's u / g (incl. exp(g_last), sunk
+                # to the decay) must precede the next chunk's loads, else the
+                # loop-carried copy drains vmcnt every step.
+                rocdl.sched_barrier(0)
+                u_nx, g_nx = _load_ug(next_i_t)
 
-            gpu.barrier()
-
-            # h snapshot store: the transpose buffer is read-only from here and
-            # gated_v is in a different LDS region, so the two do not conflict.
-            if const_expr(SNAP_ROUNDS > 1):
-                _snap_flush_round(1)
-
-            if const_expr(SNAPSHOT_DTYPE_BF16):
-                K_VECS = K // LOAD_VEC_WIDTH
-                NUM_HT_VECS = BV * K_VECS
-                for vbase in range_constexpr(0, NUM_HT_VECS, BLOCK_THREADS):
-                    vec_idx = vbase + tid
-                    kv = vec_idx % K_VECS
-                    v_loc = vec_idx // K_VECS
-                    kg_lo = kv * 2
-                    val_lo = _lds_read_x4(fx.slice(sHT, (v_loc, kg_lo, None)))
-                    val_hi = _lds_read_x4(fx.slice(sHT, (v_loc, kg_lo + 1, None)))
-                    vec8 = val_lo.shuffle(val_hi, [0, 1, 2, 3, 4, 5, 6, 7])
-                    v_global = i_v * BV + v_loc
-                    _store_vec(
-                        cp_bf16x8,
-                        fx.slice(h_view, (i_t_i32, v_global, kv, None)),
-                        vec8,
-                        LOAD_VEC_WIDTH,
-                        fx.BFloat16,
+                # -- GEMM2: h += k^T @ v_new_gated over this wave's 64-K block.
+                a_frags = [
+                    _lds_read_x4(
+                        fx.slice(sK, (wt * 16 + lane_n, (None, kt * 4 + lane_q)))
                     )
-
-            # -- GEMM2: h += k^T @ v_new_gated, each 64-K block its own M tile,
-            # k panel view and accumulator. A takes an fx.slice per k-tile.
-            BT_STEPS = BT // K_STEP
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                for bt_s in range_constexpr(BT_STEPS):
-                    for half in range_constexpr(K_STEP // 16):
-                        kt = bt_s * (K_STEP // 16) + half
-                        frag_k[kb][None, None, kt].store(
-                            _lds_read_x4(
-                                fx.slice(
-                                    sK[kb],
-                                    (wid * 16 + lane_n, (None, kt * 4 + lane_m_base)),
-                                )
-                            )
+                    for kt in range(BT_TILES)
+                ]
+                for nr in range_constexpr(N_REPEAT):
+                    for kt in range_constexpr(BT_TILES):
+                        b_frag = _lds_read_x4(
+                            fx.slice(sGV4, (gv_r_cells[nr] + kt * 4 * BV, None))
                         )
-                        fx.copy(
-                            cp_lds_x4,
-                            pS_gv[None, None, kt],
-                            frag_gv_rt[None, None, kt],
+                        h_acc[nr] = _mfma(a_frags[kt], b_frag, h_acc[nr])
+
+                # Stage chunk i+1 (WAR on hp / wp: every wave is past barrier B,
+                # hence past its GEMM1 and snapshot reads).
+                _stage_h()
+                if const_expr(not gemm1):
+                    _store_w(w_nx)
+
+                results = yield [_concat(h_acc), k_nx, u_nx, g_nx]
+
+            h_out = _split(fx.Vector(results[0], (H_ACC_ELEMS,), fx.Float32), 4)
+
+            # -- Epilogue -- acc_val is already f32x4 with element i at K offset
+            # i, so the final state stores as one buffer_store_dwordx4.
+            if const_expr(STORE_FINAL_STATE):
+
+                def _store_fs(out_vecs):
+                    for nr in range_constexpr(N_REPEAT):
+                        ht_col, ht_kgroup = _state_coord(kb, nr)
+                        _store_vec(
+                            cp_state_x4,
+                            fx.slice(ht_view, (ht_col, ht_kgroup, None)),
+                            out_vecs[nr],
+                            4,
+                            state_num,
                         )
-                        fx.gemm(
-                            tiled_mma,
-                            frag_h_accs[kb],
-                            frag_k[kb][None, None, kt],
-                            frag_gv[None, None, kt],
-                            frag_h_accs[kb],
-                        )
 
-            # Publish the prefetched w_next/k_next to LDS for the next
-            # iteration; the barrier ensures GEMM2 is done with the old panels.
-            has_next = next_chunk_base < T_local
-            if has_next:
-                gpu.barrier()
-                _store_w_rows(w_next)
-                _store_k_pairs(k_next)
+                if const_expr(STATE_DTYPE_BF16):
+                    _emit_bf16(h_out, _store_fs)
+                else:
+                    _store_fs(h_out)
 
-            results = yield [
-                frag_h_accs[kb].load() for kb in range_constexpr(NUM_K_BLOCKS)
-            ]
-
-        for kb in range_constexpr(NUM_K_BLOCKS):
-            frag_h_accs[kb].store(fx.Vector(results[kb], (H_ACC_ELEMS,), fx.Float32))
-
-        # -- Epilogue -- acc_val is already f32x4 with element i at K offset i,
-        # so the final state stores as one buffer_store_dwordx4.
-        if const_expr(STORE_FINAL_STATE):
-            for kb in range_constexpr(NUM_K_BLOCKS):
-                for slot in range_constexpr(N_REPEAT):
-                    acc_val = fx.Vector(frag_h_accs[kb][None, None, slot].load())
-                    ht_col, ht_kgroup = _state_coord(kb, slot)
-                    if const_expr(STATE_DTYPE_BF16):
-                        out_vec = _f32x4_to_bf16x4(acc_val)
-                    else:
-                        out_vec = acc_val
-                    _store_vec(
-                        cp_state_x4,
-                        fx.slice(ht_view, (ht_col, ht_kgroup, None)),
-                        out_vec,
-                        4,
-                        state_num,
-                    )
+        # The wave set is wave-uniform; readfirstlane makes the branch scalar.
+        set1 = fx.Int32(rocdl.readfirstlane(T.i32, ws.ir_value())) == 1
+        if set1:
+            _run(1)
+        else:
+            _run(0)
 
     # -- Host launcher ------------------------------------------------------
     @flyc.jit

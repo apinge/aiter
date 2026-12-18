@@ -38,6 +38,7 @@ from ..triton._triton_kernels.gated_delta_rule.utils import (
     prepare_rebased_cu_seqlens,
 )
 from .kernels.chunk_gated_delta_h import compile_chunk_gated_delta_h
+from .kernels.gdn_chunk_o import compile_gdn_chunk_o
 from .kernels.gdn_prepare import compile_gdn_prepare
 from .kernels.tensor_shim import _run_compiled
 
@@ -49,6 +50,7 @@ _RCP_LN2 = math.log2(math.e)
 __all__ = [
     "chunk_gated_delta_rule_fwd_h_flydsl",
     "chunk_gated_delta_rule_fwd_h_flydsl_opt",
+    "gdn_chunk_o_fwd_flydsl",
     "gdn_prepare_flydsl_supported",
     "gdn_prepare_fwd_flydsl",
 ]
@@ -1606,3 +1608,71 @@ def gdn_prepare_fwd_flydsl(
     )
 
     return w_bar, u_bar, g_cumsum
+
+
+# -- GDN chunk output host wrapper (FlyDSL, gfx942) ----------------------------
+
+
+def gdn_chunk_o_fwd_flydsl(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    o: torch.Tensor,
+    h: torch.Tensor,
+    g: torch.Tensor,
+    scale: float,
+    cu_seqlens: torch.Tensor,
+    sequence_ids: torch.Tensor,
+    chunk_ids: torch.Tensor,
+    index_stride: int,
+    num_chunks: int,
+    stream=None,
+) -> torch.Tensor:
+    """Chunk output of the GDN prefill, bit-identical to the gfx942 Gluon kernel.
+
+    Serves the slice of ``chunk_fwd_o_opt_vk`` that runs
+    ``chunk_fwd_kernel_o_opt_vk_gfx942``: one packed varlen batch of contiguous
+    bf16 tensors, K = V = 128, BT = 64, fp32 ``g`` in log2 space, on gfx942.
+
+    Args:
+        q, k: [1, T, Hg, 128].
+        v: [1, H, T_flat, 128] head-major ``v_new``; ``H % Hg == 0``.
+        o: [1, T, H, 128], written in place and returned.
+        h: [1, NT, H, 128 (V), 128 (K)] chunk-start states.
+        g: [1, H, T_flat] cumulative gates.
+        cu_seqlens: kernel (rebased) cu_seqlens of the prefill sequences.
+        sequence_ids, chunk_ids, index_stride: the chunk schedule, either two
+            arrays (``index_stride`` 1) or one interleaved [sequence, chunk]
+            array and its view ``[1:]`` (``index_stride`` 2).
+        num_chunks: NT, the number of scheduled chunks.
+        stream: launch stream; defaults to the current stream.
+    """
+    H, Hg = v.shape[1], q.shape[2]
+    if H % Hg:
+        raise ValueError(
+            f"gdn_chunk_o_fwd_flydsl needs H % Hg == 0; got H={H}, Hg={Hg}."
+        )
+    if num_chunks == 0:
+        return o
+    sequence_ids = _as_int32(sequence_ids)
+    # index_stride 2 reads the chunk ids from the same (narrowed) array.
+    chunk_ids = sequence_ids[1:] if index_stride == 2 else _as_int32(chunk_ids)
+    if stream is None:
+        stream = torch.cuda.current_stream()
+    _run_compiled(
+        compile_gdn_chunk_o(H, Hg, index_stride),
+        q,
+        k,
+        v,
+        h,
+        g,
+        o,
+        _as_int32(cu_seqlens),
+        sequence_ids,
+        chunk_ids,
+        float(scale),
+        v.shape[2],
+        num_chunks * H,
+        stream,
+    )
+    return o
