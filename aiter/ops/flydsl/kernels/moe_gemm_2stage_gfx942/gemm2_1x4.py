@@ -442,8 +442,10 @@ def _build_moe_gemm2_1x4(
                 )
                 scale_lds_logical = fx.make_view(
                     fx.get_iter(scale_lds),
+                    # Cover one MMA N tile for FlyDSL >= 0.5.1. Stride 0
+                    # keeps every column on the same per-channel scale.
                     fx.make_layout(
-                        ((4, 2, 2, 4, 4), 1),
+                        ((4, 2, 2, 4, 4), 16),
                         ((1, 16, 32, 64, 4), 0),
                     ),
                 )
