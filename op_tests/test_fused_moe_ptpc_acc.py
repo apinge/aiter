@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""FP8 PTPC accuracy: Qwen3.8 Flash Next FlyDSL and Qwen3.5 asmjit."""
+"""FP8 PTPC accuracy: Qwen3.8 / Qwen3.5 FlyDSL and Qwen3.5 asmjit."""
 
 from __future__ import annotations
 
@@ -36,11 +36,15 @@ CONFIG_CSV = (
     / "aiter/configs/model_configs/qwen3_8_flash_next_fp8_ptpc_tuned_fmoe.csv"
 )
 
-TP_CONFIGS = {
-    640: "qwen3_8_flash_next_tp1",
-    320: "qwen3_8_flash_next_tp2",
-    192: "qwen3_8_flash_next_tp4",
+FLYDSL_CONFIGS = {
+    (2560, 640, 513, 11): "qwen3_8_flash_next_tp1",
+    (2560, 320, 513, 11): "qwen3_8_flash_next_tp2",
+    (2560, 192, 513, 11): "qwen3_8_flash_next_tp4",
+    (2048, 256, 257, 9): "qwen3_5_35b_tp2",
 }
+QWEN35_FLYDSL_CSV = CONFIG_CSV.with_name(
+    "qwen3_5_35b_fp8_ptpc_tuned_fmoe_tp1_tp2.csv"
+)
 ASMJIT_CONFIGS = {
     (4096, 128, 513, 11): "qwen3_5_397b_tp8",
     (3072, 128, 257, 9): "qwen3_5_122b_tp8",
@@ -71,16 +75,15 @@ def load_selected_cases(
         for row in csv.DictReader(handle):
             inter_dim = int(row["inter_dim"])
             kernel_name = row["kernelName1"]
+            shape = tuple(
+                int(row[key]) for key in ("model_dim", "inter_dim", "expert", "topk")
+            )
             if kernel_name.startswith("impl__asmjit_gfx942__"):
                 backend = "asmjit"
-                shape = tuple(
-                    int(row[key])
-                    for key in ("model_dim", "inter_dim", "expert", "topk")
-                )
                 model = ASMJIT_CONFIGS.get(shape)
             elif kernel_name.startswith("impl__flydsl_gfx942__"):
                 backend = "flydsl"
-                model = TP_CONFIGS.get(inter_dim)
+                model = FLYDSL_CONFIGS.get(shape)
             else:
                 continue
             if model is None or (models is not None and model not in models):
@@ -335,21 +338,102 @@ def run_case(
     return {**case, "diff": diff, "mismatch_ratio": mismatch_ratio, "status": "PASS"}
 
 
+def check_down_epilogue(path: str, quant: str) -> dict[str, Any]:
+    """Exercise production Down kernels with exact products and BF16 rounding ties."""
+    from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
+    from aiter.jit.utils.chip_info import get_cu_num
+    from aiter.ops.flydsl import fused_moe_gfx942 as backend
+
+    hidden, inter, topk = 512, 256, 1
+    block_m = 256 if path == "8x1" else 64
+    # One full 8x1 task per CU plus a tail prevents compact's balancing policy
+    # from converting all full tasks into tails on a small regression input.
+    token = get_cu_num() * 256 + 64 if path == "8x1_compact" else block_m
+    inputs = torch.zeros((token, topk, inter), dtype=DTYPE)
+    inputs[:, :, 0] = 1
+    weights = torch.zeros((1, hidden, inter), dtype=DTYPE)
+    weights[0, :, 0] = torch.where((torch.arange(hidden) // 4) % 2 == 0, 1.0, -1.0)
+    # Exact FP32 products: below/above halfway, and both even/odd halfway ties.
+    values = torch.tensor(
+        [1.0 + 1 / 512, 1.0 + 3 / 512, 1.0 + 1 / 256, 1.0 + 3 / 256],
+        dtype=torch.float32,
+    )
+    if path == "default":
+        # This checks both scale-view broadcast branches without requiring the
+        # unchanged default epilogue to adopt specialized-Down RNE semantics.
+        values = torch.tensor([1.0, 1.5, 2.0, 2.5], dtype=torch.float32)
+    scale = values.repeat(hidden // 4) if quant == "ptpc" else values[1:2]
+    expected_row = (weights[0, :, 0].float() * scale).to(DTYPE)
+    weight_scale = scale.reshape(1, -1, 1).contiguous()
+    act_scale = torch.ones(
+        (token, topk) if quant == "ptpc" else (1,), dtype=torch.float32
+    )
+    topk_ids = torch.zeros((token, topk), dtype=torch.int32)
+    topk_weight = torch.ones((token, topk), dtype=torch.float32)
+    sorted_ids, sorted_weights, experts, valid, _, _, locations = moe_sorting(
+        topk_ids, topk_weight, 1, hidden, DTYPE, block_m, output_aux=AUX_SORT_OPUS
+    )
+    padding = None if path == "default" else 128
+    output = torch.full(
+        (experts.numel() * block_m, hidden + (padding or 0) // 2),
+        float("nan"), dtype=DTYPE,
+    )
+    kernel = backend._get_compiled_kernel(
+        N=hidden, K=inter, weight_dtype_str="fp8", quant_type_str=quant,
+        TOPK=topk, BLOCK_TILE_SIZE_M=block_m,
+        BLOCK_TILE_SIZE_N=256 if path == "1x4_64x256" else 128,
+        stage="down", alg="prefill_1x4", E=1, USE_ATOMIC_WRITE=False,
+        act_quant_type_str=quant, down_path=path,
+        down_output_padding_bytes=padding, METADATA_TILE_SIZE_M=block_m,
+    )
+    args = (
+        inputs.to(FP8_DTYPE), shuffle_weight(weights.to(FP8_DTYPE), layout=(16, 16)),
+        output, sorted_ids, sorted_weights, experts, valid,
+        weight_scale, act_scale, token, experts.numel(),
+    )
+    if path == "8x1_compact":
+        from aiter.ops.flydsl.kernels.moe_gemm_2stage_gfx942.gemm2_8x1_compact import (
+            allocate_task_buffers,
+        )
+
+        full, tail, counts = allocate_task_buffers(experts, 1)
+        backend._launch(kernel, *args, full, tail, counts, full.shape[0], tail.shape[0])
+        assert counts.tolist() == [token - 64, 64], (
+            "compact must exercise full and tail tasks"
+        )
+    elif path == "default":
+        backend._launch(
+            kernel, *args, *backend._activation_scalars("silu", 1.0, 1.0, None)
+        )
+    else:
+        backend._launch(kernel, *args)
+    assert bool((locations >= 0).all())
+    actual = output[locations.long(), :hidden]
+    expected = expected_row.expand(token, hidden)
+    # Exact comparison is intentional only for this constructed arithmetic.
+    # The model tests retain their existing elementwise/diff thresholds.
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    return {"path": path, "quant": quant, "token": token, "status": "PASS"}
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--config",
     type=Path,
     default=None,
-    help="Select cases from one CSV; default: Flash Next and all three Qwen3.5 CSVs",
+    help="Select one CSV; default: Flash Next, Qwen3.5 TP2 FlyDSL and asmjit CSVs",
 )
 parser.add_argument(
     "-m",
     "--model",
-    choices=list(TP_CONFIGS.values()) + list(ASMJIT_CONFIGS.values()),
+    choices=list(FLYDSL_CONFIGS.values()) + list(ASMJIT_CONFIGS.values()),
     nargs="*",
     default=None,
 )
-parser.add_argument("-t", "--tokenNum", type=int, nargs="*", default=None)
+parser.add_argument(
+    "-t", "--tokenNum", type=int, nargs="*", default=None,
+    help="Filter model rows; fixed regressions still run when FlyDSL is selected",
+)
 parser.add_argument("--backend", choices=("all", "flydsl", "asmjit"), default="all")
 
 
@@ -362,7 +446,9 @@ if __name__ == "__main__":
         sys.exit(0)
 
     args = parser.parse_args()
-    config_files = [args.config] if args.config else [CONFIG_CSV, *ASMJIT_CSVS]
+    config_files = (
+        [args.config] if args.config else [CONFIG_CSV, QWEN35_FLYDSL_CSV, *ASMJIT_CSVS]
+    )
     cases = []
     for config_file in config_files:
         if not config_file.is_file():
@@ -378,6 +464,17 @@ if __name__ == "__main__":
     if not cases:
         parser.error("no whole-graph rows matched the requested filters")
 
+    import pandas as pd
+
+    if any(case["backend"] == "flydsl" for case in cases):
+        regressions = [
+            check_down_epilogue(path, quant)
+            for path in ("default", "1x4_64x256", "8x1", "8x1_compact")
+            for quant in ("ptpc", "per_tensor")
+        ]
+        print("Down epilogue regressions:")
+        print(pd.DataFrame(regressions).to_markdown(index=False))
+
     all_results = []
     for model in sorted({case["model"] for case in cases}):
         group = [case for case in cases if case["model"] == model]
@@ -389,8 +486,6 @@ if __name__ == "__main__":
             all_results.append(run_case(case, weights))
         del weights
         torch.cuda.empty_cache()
-
-    import pandas as pd
 
     result_df = pd.DataFrame(all_results)
     print(result_df.to_markdown(index=False))
