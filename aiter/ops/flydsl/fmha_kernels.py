@@ -28,7 +28,6 @@ import torch
 import torch.nn.functional as F
 
 from .kernels.flash_attn_func_gfx1201 import build_flash_attn_func_module
-from .kernels.fmha_gfx1250.fmha_kernel import flash_attn_varlen_d192_gfx1250
 
 __all__ = [
     "flydsl_flash_attn_func",
@@ -255,6 +254,10 @@ def flydsl_flash_attn_varlen_func(
     )
     if not supported:
         return None
+
+    # Keep gfx942 imports independent of the gfx1250 kernel's legacy FlyDSL
+    # allocator, which is no longer shipped in FlyDSL 0.6.0.
+    from .kernels.fmha_gfx1250.fmha_kernel import flash_attn_varlen_d192_gfx1250
 
     # gfx1250 — varlen THD, D_qk=192 D_v=128, bf16
     if out is None:

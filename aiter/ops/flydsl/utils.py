@@ -77,8 +77,7 @@ def is_flydsl_available() -> bool:
     # during config registration, so report flydsl as unavailable there instead
     # of failing the import.
     try:
-        from flydsl.runtime.device import get_rocm_arch
-        from flydsl.utils.smem_allocator import SMEM_CAPACITY_MAP
+        from flydsl.runtime.device import SMEM_CAPACITY_MAP, get_rocm_arch
     except ImportError as e:
         # A flydsl release without these names cannot run aiter's flydsl kernels either;
         # report it unavailable so tuned flydsl rows fall back instead of raising.

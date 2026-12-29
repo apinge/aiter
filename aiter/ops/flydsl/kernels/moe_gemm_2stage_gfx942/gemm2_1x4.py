@@ -8,12 +8,9 @@ import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import llvm
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import arith, const_expr, range_constexpr
 from flydsl.expr.typing import Vector as Vec
-from flydsl.expr.typing import as_ir_value
-from flydsl.expr.utils.arith import _to_raw as _raw
 
 from . import common as fxh
 from .common import get_down_device_config as _get_down_device_config
@@ -143,26 +140,9 @@ def _build_moe_gemm2_1x4(
         return vm_lo | (expcnt << 4) | (lgkmcnt << 8) | (vm_hi << 14)
 
     def _pack_scaled_bf16_pairs(values, scales):
-        # 0x8000在这里按f32位型参与FMA；v_perm只取高16位，因此不是BF16 RNE。
-        fma_bias = as_ir_value(fx.Uint32(0x8000)).bitcast(fx.Float32.ir_type)
-        scaled = fxh.eltwise_op("llvm.fma.f32", values, scales, fma_bias)
-        selector = fx.Uint32(0x07060302)
-        packed = []
-        for index in range_constexpr(0, scaled.numel, 2):
-            packed.append(
-                llvm.inline_asm(
-                    ir.IntegerType.get_signless(32),
-                    [
-                        _raw(scaled[index + 1]),
-                        _raw(scaled[index]),
-                        _raw(selector),
-                    ],
-                    "v_perm_b32 $0, $1, $2, $3",
-                    "=v,v,v,s",
-                    has_side_effects=True,
-                )
-            )
-        return packed
+        # Round before packing; a Float32 FMA bias cannot round BF16 mantissa bits.
+        packed = fxh._f32_to_bf16(values * scales).bitcast(fx.Uint32)
+        return [packed[index] for index in range_constexpr(packed.numel)]
 
     def _store_scaled_bf16(source, scales, destination):
         for src, scale, dst in fxh.all_elements(source, scales, destination):
@@ -442,8 +422,10 @@ def _build_moe_gemm2_1x4(
                 )
                 scale_lds_logical = fx.make_view(
                     fx.get_iter(scale_lds),
+                    # Cover one MMA N tile for FlyDSL >= 0.5.1. Stride 0
+                    # keeps every column on the same per-channel scale.
                     fx.make_layout(
-                        ((4, 2, 2, 4, 4), 1),
+                        ((4, 2, 2, 4, 4), 16),
                         ((1, 16, 32, 64, 4), 0),
                     ),
                 )

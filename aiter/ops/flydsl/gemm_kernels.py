@@ -11,8 +11,7 @@ from itertools import product
 
 import flydsl.expr as fx
 import torch
-from flydsl.runtime.device import get_rocm_arch
-from flydsl.utils.smem_allocator import SMEM_CAPACITY_MAP
+from flydsl.runtime.device import SMEM_CAPACITY_MAP, get_rocm_arch
 from torch import Tensor
 
 from aiter import logger

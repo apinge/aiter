@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Accuracy test for Qwen3.5 125B BF16 FlyDSL and CK MoE kernels."""
+"""Accuracy test for Qwen3.8 Flash Next BF16 FlyDSL and CK MoE kernels."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import argparse
 import csv
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 CONFIG_CSV = (
     Path(__file__).resolve().parents[1]
@@ -232,15 +234,27 @@ def run_case(
     )
 
     validate_dispatch(case)
-    out = fused_moe(
-        hidden_states,
-        w1,
-        w2,
-        topk_weight,
-        topk_ids,
-        activation=ACTIVATION,
-        quant_type=QUANT_TYPE,
-    )
+    if case["backend"] == "flydsl":
+        from aiter.ops.flydsl import fused_moe_gfx942 as backend
+
+        observed = patch.object(
+            backend, "run_flydsl_moe_gfx942", wraps=backend.run_flydsl_moe_gfx942
+        )
+    else:
+        observed = nullcontext()
+    with observed as launched:
+        out = fused_moe(
+            hidden_states, w1, w2, topk_weight, topk_ids,
+            activation=ACTIVATION, quant_type=QUANT_TYPE,
+        )
+    if case["backend"] == "flydsl":
+        assert launched.call_count == 1, (
+            "default dispatch did not call FlyDSL exactly once"
+        )
+        expected_config = case["kernel_name1"].split("__", 2)[2]
+        assert launched.call_args.args[12] == expected_config, (
+            "default dispatch selected a different FlyDSL config"
+        )
     torch.cuda.synchronize()
 
     assert out is not None, f"{case['backend']} returned no output"
@@ -277,9 +291,39 @@ def run_case(
     return {**case, "diff": diff, "mismatch_ratio": mismatch_ratio, "status": "PASS"}
 
 
-parser = argparse.ArgumentParser(
-    description="Qwen3.5 125B BF16 FlyDSL/CK MoE accuracy test"
-)
+def check_prefill_rounding() -> dict[str, Any]:
+    """A halfway Gate/Up result must use BF16 ties-to-even, for both signs."""
+    from aiter.ops.flydsl.fused_moe_gfx942 import run_flydsl_moe_gfx942
+
+    token, hidden, inter = 64, 512, 256
+    inputs = torch.zeros((token, hidden), dtype=DTYPE)
+    inputs[:, 0], inputs[:, 1] = 1, 3 / 128
+    w1 = torch.zeros((1, 2 * inter, hidden), dtype=DTYPE)
+    w1[0, :2, 0] = 32
+    w1[0, inter, :2] = 1.5
+    w1[0, inter + 1, :2] = -1.5
+    w2 = torch.zeros((1, hidden, inter), dtype=DTYPE)
+    w2[0, :hidden // 2, 0] = 1
+    w2[0, hidden // 2:, 1] = 1
+    ids = torch.zeros((token, 1), dtype=torch.int32)
+    routing = torch.ones((token, 1), dtype=torch.float32)
+    reference = get_torch_ref(inputs, w1, w2, routing, ids)
+    # Gate=32 and Up=+/-1.53515625 produce +/-49.125, halfway between
+    # BF16 +/-49 and +/-49.25. RNE selects 49; the previous RTA selected 49.25.
+    assert bool((reference[:, :hidden // 2] == 49).all())
+    assert bool((reference[:, hidden // 2:] == -49).all())
+    output = run_flydsl_moe_gfx942(
+        inputs,
+        shuffle_weight(w1, layout=(16, 16)),
+        shuffle_weight(w2, layout=(16, 16)),
+        routing, ids, ACTIVATION, QUANT_TYPE, None, None, None, None, 0,
+        config_string="64_128_128_True",
+    )
+    torch.testing.assert_close(output, reference, rtol=0, atol=0)
+    return {"check": "prefill BF16 halfway rounding", "token": token, "status": "PASS"}
+
+
+parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument(
     "--backend",
     choices=["flydsl", "ck"],
@@ -293,7 +337,10 @@ parser.add_argument(
     nargs="*",
     default=None,
 )
-parser.add_argument("-t", "--tokenNum", type=int, nargs="*", default=None)
+parser.add_argument(
+    "-t", "--tokenNum", type=int, nargs="*", default=None,
+    help="Filter model rows; the rounding regression still runs for FlyDSL",
+)
 
 
 if __name__ == "__main__":
@@ -315,6 +362,11 @@ if __name__ == "__main__":
     if not cases:
         parser.error("no BF16 FlyDSL or CK rows matched the requested filters")
 
+    import pandas as pd
+
+    if any(case["backend"] == "flydsl" for case in cases):
+        print(pd.DataFrame([check_prefill_rounding()]).to_markdown(index=False))
+
     all_results = []
     for inter_dim in sorted({case["inter_dim"] for case in cases}, reverse=True):
         group = [case for case in cases if case["inter_dim"] == inter_dim]
@@ -326,8 +378,6 @@ if __name__ == "__main__":
             all_results.append(run_case(case, weights))
         del weights
         torch.cuda.empty_cache()
-
-    import pandas as pd
 
     result_df = pd.DataFrame(all_results)
     print(result_df.to_markdown(index=False))
