@@ -1320,18 +1320,20 @@ def _build_moe_gemm2_default(
             fx.gpu.barrier()  # make sure all threads finished using ldsA (since it's reused by ldsC)
 
             arg_w_scale = None
+            # Cover one MMA N tile when constructing a C fragment. The zero
+            # column stride broadcasts the same scale without extra storage.
             if const_expr(weight_quant_type == "per_tensor"):
                 arg_w_scale = fx.make_view(
-                    fxh._as_ptr(p_w_scale) + expert_id, fx.make_layout((N, 1), (0, 0))
+                    fxh._as_ptr(p_w_scale) + expert_id, fx.make_layout((N, 16), (0, 0))
                 )
-                arg_w_scale = fx.flat_divide(arg_w_scale, (BLOCK_N, 1))
+                arg_w_scale = fx.flat_divide(arg_w_scale, (BLOCK_N, 16))
             if const_expr(weight_quant_type == "ptpc"):
                 arg_w_scale = fx.make_view(
                     fxh._as_ptr(p_w_scale) + expert_id * N,
-                    fx.make_layout((N, 1), (1, 0)),
+                    fx.make_layout((N, 16), (1, 0)),
                 )
-                # (BLOCK_N, 1, num_block_N, 1)
-                arg_w_scale = fx.flat_divide(arg_w_scale, (BLOCK_N, 1))
+                # (BLOCK_N, 16, num_block_N, 1)
+                arg_w_scale = fx.flat_divide(arg_w_scale, (BLOCK_N, 16))
 
             arg_a_scale = None
             if const_expr(act_quant_type == "per_tensor"):
