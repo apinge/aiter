@@ -338,13 +338,16 @@ def run_case(
     return {**case, "diff": diff, "mismatch_ratio": mismatch_ratio, "status": "PASS"}
 
 
-def check_down_epilogue(path: str, quant: str) -> dict[str, Any]:
-    """Exercise production Down kernels with exact products and BF16 rounding ties."""
+def check_down_epilogue(
+    path: str, quant: str, *, inter: int = 256, pattern: str = "rounding"
+) -> dict[str, Any]:
+    """Check production Down kernels with exact rounding and dense integer products."""
     from aiter.fused_moe import AUX_SORT_OPUS, moe_sorting
     from aiter.jit.utils.chip_info import get_cu_num
     from aiter.ops.flydsl import fused_moe_gfx942 as backend
 
-    hidden, inter, topk = 512, 256, 1
+    assert pattern in ("rounding", "signed_unit")
+    hidden, topk = (2560 if pattern == "signed_unit" else 512), 1
     block_m = 256 if path == "8x1" else 64
     # One full 8x1 task per CU plus a tail prevents compact's balancing policy
     # from converting all full tasks into tails on a small regression input.
@@ -362,8 +365,20 @@ def check_down_epilogue(path: str, quant: str) -> dict[str, Any]:
         # This checks both scale-view broadcast branches without requiring the
         # unchanged default epilogue to adopt specialized-Down RNE semantics.
         values = torch.tensor([1.0, 1.5, 2.0, 2.5], dtype=torch.float32)
+    if pattern == "signed_unit":
+        # Every K tile contributes. FP8 +/-1 products and their integer sums
+        # are exact in FP32, so arithmetic tolerance cannot hide stale data.
+        torch.manual_seed(1234)
+        inputs = (torch.randint(0, 2, inputs.shape) * 2 - 1).to(DTYPE)
+        weights = (torch.randint(0, 2, weights.shape) * 2 - 1).to(DTYPE)
+        values = torch.tensor([0.25, 0.5, 1.0, 2.0], dtype=torch.float32)
     scale = values.repeat(hidden // 4) if quant == "ptpc" else values[1:2]
-    expected_row = (weights[0, :, 0].float() * scale).to(DTYPE)
+    if pattern == "signed_unit":
+        expected = (
+            (inputs.view(token, inter).float() @ weights[0].float().t()) * scale
+        ).to(DTYPE)
+    else:
+        expected = (weights[0, :, 0].float() * scale).to(DTYPE).expand(token, hidden)
     weight_scale = scale.reshape(1, -1, 1).contiguous()
     act_scale = torch.ones(
         (token, topk) if quant == "ptpc" else (1,), dtype=torch.float32
@@ -397,23 +412,33 @@ def check_down_epilogue(path: str, quant: str) -> dict[str, Any]:
         )
 
         full, tail, counts = allocate_task_buffers(experts, 1)
-        backend._launch(kernel, *args, full, tail, counts, full.shape[0], tail.shape[0])
+        launch_args = (*args, full, tail, counts, full.shape[0], tail.shape[0])
+    elif path == "default":
+        launch_args = (*args, *backend._activation_scalars("silu", 1.0, 1.0, None))
+    else:
+        launch_args = args
+    assert bool((locations >= 0).all())
+    # Exact comparison is intentional only for this constructed arithmetic.
+    # The model tests retain their existing elementwise/diff thresholds.
+    repeats = 20 if pattern == "signed_unit" else 1
+    for repeat in range(repeats):
+        output.fill_(float("nan"))
+        backend._launch(kernel, *launch_args)
+        actual = output[locations.long(), :hidden]
+        torch.testing.assert_close(
+            actual, expected, rtol=0, atol=0,
+            msg=lambda message: (
+                f"{path} {quant} K={inter} {pattern} repeat={repeat}: {message}"
+            ),
+        )
+    if path == "8x1_compact":
         assert counts.tolist() == [token - 64, 64], (
             "compact must exercise full and tail tasks"
         )
-    elif path == "default":
-        backend._launch(
-            kernel, *args, *backend._activation_scalars("silu", 1.0, 1.0, None)
-        )
-    else:
-        backend._launch(kernel, *args)
-    assert bool((locations >= 0).all())
-    actual = output[locations.long(), :hidden]
-    expected = expected_row.expand(token, hidden)
-    # Exact comparison is intentional only for this constructed arithmetic.
-    # The model tests retain their existing elementwise/diff thresholds.
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    return {"path": path, "quant": quant, "token": token, "status": "PASS"}
+    return {
+        "path": path, "quant": quant, "token": token, "inter_dim": inter,
+        "pattern": pattern, "repeats": repeats, "status": "PASS",
+    }
 
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -435,6 +460,10 @@ parser.add_argument(
     help="Filter model rows; fixed regressions still run when FlyDSL is selected",
 )
 parser.add_argument("--backend", choices=("all", "flydsl", "asmjit"), default="all")
+parser.add_argument(
+    "--repeat", type=int, default=1,
+    help="Repeat the selected model rows with the same seeds and unchanged accuracy checks",
+)
 
 
 if __name__ == "__main__":
@@ -446,6 +475,8 @@ if __name__ == "__main__":
         sys.exit(0)
 
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be at least 1")
     config_files = (
         [args.config] if args.config else [CONFIG_CSV, QWEN35_FLYDSL_CSV, *ASMJIT_CSVS]
     )
@@ -472,6 +503,10 @@ if __name__ == "__main__":
             for path in ("default", "1x4_64x256", "8x1", "8x1_compact")
             for quant in ("ptpc", "per_tensor")
         ]
+        regressions.extend(
+            check_down_epilogue("8x1_compact", quant, inter=640, pattern="signed_unit")
+            for quant in ("ptpc", "per_tensor")
+        )
         print("Down epilogue regressions:")
         print(pd.DataFrame(regressions).to_markdown(index=False))
 
@@ -482,8 +517,9 @@ if __name__ == "__main__":
         weights = build_weights(
             first["expert"], first["inter_dim"], first["hidden_size"]
         )
-        for case in group:
-            all_results.append(run_case(case, weights))
+        for repeat in range(args.repeat):
+            for case in group:
+                all_results.append({**run_case(case, weights), "repeat": repeat + 1})
         del weights
         torch.cuda.empty_cache()
 

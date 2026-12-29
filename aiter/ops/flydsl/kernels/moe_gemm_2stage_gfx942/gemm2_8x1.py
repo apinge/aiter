@@ -231,8 +231,15 @@ def pack_8x1_record(pair, scale, *, c, row_scale, weight_quant_type):
     for row in range_constexpr(2):
         for ng in range_constexpr(2 * pair, 2 * pair + 2):
             if const_expr(weight_quant_type == "ptpc"):
-                weighted.append(fxh.eltwise_op("v_fma_f32", Vec(c[None, ng, row].load()),
-                                              Vec(scale[None, ng % 2, row].load()), fx.Float32(0.0)))
+                # Keep MFMA-to-VALU hazards visible to LLVM's instruction scheduler.
+                weighted.append(
+                    fxh.eltwise_op(
+                        "llvm.fma.f32",
+                        Vec(c[None, ng, row].load()),
+                        Vec(scale[None, ng % 2, row].load()),
+                        fx.Float32(0.0),
+                    )
+                )
             else:
                 weighted.append(Vec(c[None, ng, row].load()))
             rows.append(Vec(row_scale[None, ng, row].load()))
@@ -985,9 +992,10 @@ def run_8x1_tile(
             b_prefetch[prefetch_slot] = read_b_g2r(
                 b_g2r_n, b_g2r_kb, b_g2r_half, prefetch_slot=prefetch_slot,
             )
-        if const_expr(first and (step == 0 or (k == 320 and step == 1))):
-            # q0已错相：Q1的跨组消费者需要双方LDS写完成；K320另保留首次H/K128交接。
-            rocdl.s_waitcnt(lgkmcnt=0)
+        # s_barrier does not complete outstanding LDS writes. Publish Q[q+1]
+        # before the other wave group can consume it, on every pipeline step.
+        # This schedule issues the write after its reads, so wait for all LDS ops.
+        rocdl.s_waitcnt(lgkmcnt=0)
         stage_end()
 
         # Compute：packet顺序不变；当前record的MFMA与旧/新代record的pack交织。
@@ -1432,9 +1440,9 @@ def run_k192_tile(
             # prefetch Q[q+3]：复用刚提交的P[half]，读取下一N.H/下下N.L。
             fx.rocdl.sched_barrier(0)
             b_prefetch[prefetch_slot] = read_b_g2r(n + 1 + half, 1 - half)
-        if const_expr(first and half == 0):
-            # q0前已错相；另一组进入H前必须看到双方写入的完整Q1。
-            rocdl.s_waitcnt(lgkmcnt=0)
+        # As in the K128n pipeline, every cross-group handoff must publish its
+        # LDS write; the barrier alone does not wait for memory completion.
+        rocdl.s_waitcnt(lgkmcnt=0)
         stage_end()
 
         # Compute：保留pack交织与下一N的5地址准备。
