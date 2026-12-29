@@ -804,7 +804,6 @@ def _build_moe_gemm1(
         # per-N-channel fp8 weight scales (shape [value, rep_n]) and an optional per-row
         # fp8 activation scale (a_scale[m], one per C M-row) are folded into the read so
         log2_exp1 = -1.4426950408889634
-        round_bit = fx.Uint32(0x8000)
         out_bf16 = fx.make_fragment_like(gate_frag, dtype=fx.BFloat16)
         m_reps = fx.size(fx.get_shape(gate_frag)[1]).to_py_value()
         n_reps = fx.size(fx.get_shape(gate_frag)[2]).to_py_value()
@@ -845,12 +844,8 @@ def _build_moe_gemm1(
                         tmp = rocdl.exp2(T.f32, _raw(g * log2_exp1))
                         acc.append((g * rocdl.rcp(T.f32, 1.0 + tmp)) * u)
                 acc = Vec.from_elements(acc, fx.Float32)
-                acc = (
-                    ((acc.bitcast(fx.Uint32) + round_bit) >> 16)
-                    .to(fx.Uint16)
-                    .bitcast(fx.BFloat16)
-                )
-                out_bf16[None, m, n].store(acc)
+                # Match the Down input's BF16 RNE semantics, including halfway ties.
+                out_bf16[None, m, n].store(fxh._f32_to_bf16(acc))
         return out_bf16
 
     def _make_gateup_weight_view(p_weight, expert_id, contiguous_n):

@@ -7,6 +7,33 @@ import os
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
+from flydsl._mlir import ir
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import range_constexpr
+from flydsl.expr.typing import Vector as Vec
+from flydsl.expr.utils.arith import _to_raw as _raw
+
+
+def _f32_to_bf16(value):
+    """Round to nearest, ties to even, matching the gfx9_fp8 kernels."""
+    if isinstance(value, Vec):
+        return Vec.from_elements(
+            [_f32_to_bf16(value[i]) for i in range_constexpr(value.numel)],
+            fx.BFloat16,
+        )
+    # Match ck_tile/float_to_bf16_rtn_asm, including canonical NaNs (0x7FFF).
+    rounded = llvm.inline_asm(
+        ir.IntegerType.get_signless(32),
+        [_raw(value), _raw(fx.Uint32(0x7FFF)), _raw(fx.Uint32(0x7FFF0000))],
+        "v_cmp_u_f32 vcc, $1, $1\n\t"
+        "v_bfe_u32 $0, $1, 16, 1\n\t"
+        "v_add3_u32 $0, $1, $0, $2\n\t"
+        "v_cndmask_b32 $0, $0, $3, vcc",
+        "=&v,v,v,v,~{vcc}",
+        has_side_effects=False,
+    )
+    return (fx.Uint32(rounded) >> 16).to(fx.Uint16).bitcast(fx.BFloat16)
+
 
 _TORCH_TO_FX = {
     torch.bfloat16: fx.BFloat16,
